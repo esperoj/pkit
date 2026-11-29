@@ -3,9 +3,10 @@
 This module is library-only. It should not know stdout/stderr or exit codes.
 Success returns structured dataclasses; failure raises typed exceptions.
 All HTTP goes through pkit.lib.http so the whole toolkit shares one
-session, timeout and error type. URL rewriting (mirror host or proxy
-prefix) is delegated to the HttpClient; every URL this client builds is
-canonical https://web.archive.org/..., and so are the results it returns.
+session, timeout and error type. URL rewriting (mirror host, url prefix
+or worker proxy) is delegated to the HttpClient; every URL this client
+builds is canonical https://web.archive.org/..., and so are the results
+it returns.
 """
 
 import fcntl
@@ -132,10 +133,11 @@ def host_map_for(host: str) -> dict[str, str]:
     return {"web.archive.org": host}
 
 
-def _wayback_host() -> str:
-    """[wayback] host / PKIT_WAYBACK_HOST, defaulting to the mirror."""
+def _wayback_settings() -> tuple[str, str]:
+    """The [wayback] section: the mirror host and the worker proxy."""
     data = config.load()
-    return str(config.resolve(data, "wayback", {"host": DEFAULT_HOST})["host"])
+    values = config.resolve(data, "wayback", {"host": DEFAULT_HOST, "worker_proxy": ""})
+    return str(values["host"]), str(values["worker_proxy"])
 
 
 class WaybackClient(Closeable):
@@ -143,7 +145,7 @@ class WaybackClient(Closeable):
 
     This client is intentionally synchronous and simple. It can later grow
     additional methods such as latest_snapshot() or digest() while reusing
-    authentication, proxy configuration, timeout, and session.
+    authentication, transport configuration, timeout, and session.
     """
 
     def __init__(
@@ -151,7 +153,8 @@ class WaybackClient(Closeable):
         *,
         api_key: str | None = None,
         api_secret: str | None = None,
-        proxy_prefix: str | None = None,
+        url_prefix: str | None = None,
+        worker_proxy: str | None = None,
         host: str | None = None,
         lock_file: str | None = DEFAULT_LOCK_FILE,
         timeout: float | None = 120.0,
@@ -159,8 +162,17 @@ class WaybackClient(Closeable):
     ) -> None:
         self.api_key = os.getenv(ENV_ACCESS_KEY) if api_key is None else api_key
         self.api_secret = os.getenv(ENV_SECRET_KEY) if api_secret is None else api_secret
-        self.proxy_prefix = proxy_prefix or ""
-        self.host = _wayback_host() if host is None else host
+        self.url_prefix = url_prefix or ""
+        cfg_host, cfg_worker_proxy = _wayback_settings()
+        self.host = cfg_host if host is None else host
+        if self.url_prefix:
+            # An explicit url prefix is the ad-hoc transport choice and wins
+            # over the configured worker proxy, like it wins over the mirror.
+            self.worker_proxy = ""
+        elif worker_proxy is None:
+            self.worker_proxy = cfg_worker_proxy
+        else:
+            self.worker_proxy = worker_proxy
         self.lock_file = DEFAULT_LOCK_FILE if lock_file is None else lock_file
         self.timeout = timeout
         self._owns_http = http is None
@@ -168,19 +180,22 @@ class WaybackClient(Closeable):
             headers = {"Accept": "application/json"}
             if self.api_key and self.api_secret:
                 headers["Authorization"] = f"LOW {self.api_key}:{self.api_secret}"
-            if self.proxy_prefix:
-                # An explicit proxy routes canonical URLs; no mirror rewrite on top.
-                http = HttpClient(
-                    timeout=timeout, headers=headers, proxy_prefix=proxy_prefix, host_map={}
-                )
-            else:
-                http = HttpClient(timeout=timeout, headers=headers, host_map=self.host_map)
+            # A proxy (url prefix or worker) routes canonical URLs directly;
+            # no mirror rewrite on top. Without one, url_prefix=None leaves
+            # the shared [http] config in charge of non-wayback redirect hops.
+            http = HttpClient(
+                timeout=timeout,
+                headers=headers,
+                url_prefix=self.url_prefix or None,
+                worker_proxy=self.worker_proxy,
+                host_map=self.host_map,
+            )
         self._http = http
 
     @property
     def host_map(self) -> dict[str, str]:
         """The host rewrite this client's transport applies to canonical URLs."""
-        if self.proxy_prefix:
+        if self.url_prefix or self.worker_proxy:
             return {}
         return host_map_for(self.host)
 

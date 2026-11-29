@@ -1,7 +1,7 @@
 import email.message
 import io
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 
 import pytest
 
@@ -204,11 +204,11 @@ def test_request_idna_encodes_unicode_host():
     assert exc.value.status_code is None
 
 
-# --- URL rewriting: proxy_prefix -------------------------------------------
+# --- URL rewriting: url_prefix -------------------------------------------
 
 
 def test_resolve_url_inserts_slash_after_bare_prefix():
-    http = HttpClient(proxy_prefix="https://proxy.example.com")
+    http = HttpClient(url_prefix="https://proxy.example.com")
 
     assert http.resolve_url("https://example.com/a") == (
         "https://proxy.example.com/https://example.com/a"
@@ -217,7 +217,7 @@ def test_resolve_url_inserts_slash_after_bare_prefix():
 
 @pytest.mark.parametrize("suffix", ["/", "?", "="])
 def test_resolve_url_keeps_separator_prefixes(suffix):
-    http = HttpClient(proxy_prefix=f"https://proxy.example.com{suffix}")
+    http = HttpClient(url_prefix=f"https://proxy.example.com{suffix}")
 
     assert http.resolve_url("https://example.com/a") == (
         f"https://proxy.example.com{suffix}https://example.com/a"
@@ -225,28 +225,28 @@ def test_resolve_url_keeps_separator_prefixes(suffix):
 
 
 def test_resolve_url_prefix_is_idempotent():
-    http = HttpClient(proxy_prefix="https://proxy.example.com")
+    http = HttpClient(url_prefix="https://proxy.example.com")
 
     once = http.resolve_url("https://example.com/a")
 
     assert http.resolve_url(once) == once
 
 
-def test_request_routes_through_proxy_prefix(http_server):
+def test_request_routes_through_url_prefix(http_server):
     http_server.route("GET", "/https://example.com/thing", text="ok")
 
-    with HttpClient(proxy_prefix=http_server.url) as http:
+    with HttpClient(url_prefix=http_server.url) as http:
         response = http.request("GET", "https://example.com/thing")
 
     assert response.text == "ok"
     assert http_server.requests[-1]["path"] == "/https://example.com/thing"
 
 
-def test_download_routes_through_proxy_prefix(http_server, tmp_path):
+def test_download_routes_through_url_prefix(http_server, tmp_path):
     http_server.route("GET", "/https://example.com/thing", text="bytes")
     dest = tmp_path / "obj.bin"
 
-    with HttpClient(proxy_prefix=http_server.url) as http:
+    with HttpClient(url_prefix=http_server.url) as http:
         assert http.download("https://example.com/thing", dest) == dest
 
     assert dest.read_bytes() == b"bytes"
@@ -271,7 +271,7 @@ def test_resolve_url_host_map_leaves_other_hosts_alone():
 
 def test_resolve_url_no_double_proxy_on_host_map_match():
     http = HttpClient(
-        proxy_prefix="https://proxy.example.com/", host_map={"example.com": "mirror.example"}
+        url_prefix="https://proxy.example.com/", host_map={"example.com": "mirror.example"}
     )
 
     assert http.resolve_url("https://example.com/a") == "https://mirror.example/a"
@@ -295,30 +295,121 @@ def test_request_routes_through_host_map(http_server):
     assert http_server.requests[-1]["path"] == "/thing"
 
 
+# --- URL rewriting: worker_proxy --------------------------------------------
+
+
+def test_resolve_url_worker_proxy_wraps_encoded():
+    http = HttpClient(worker_proxy="https://worker.example/?url=")
+
+    assert http.resolve_url("https://example.com/a b?q=1") == (
+        "https://worker.example/?url=https%3A%2F%2Fexample.com%2Fa%20b%3Fq%3D1"
+    )
+
+
+def test_resolve_url_worker_proxy_is_idempotent():
+    http = HttpClient(worker_proxy="https://worker.example/?url=")
+
+    once = http.resolve_url("https://example.com/a")
+
+    assert http.resolve_url(once) == once
+
+
+def test_resolve_url_no_worker_on_host_map_match():
+    http = HttpClient(
+        worker_proxy="https://worker.example/?url=", host_map={"example.com": "mirror.example"}
+    )
+
+    assert http.resolve_url("https://example.com/a") == "https://mirror.example/a"
+    assert http.resolve_url("https://other.com/a") == (
+        "https://worker.example/?url=https%3A%2F%2Fother.com%2Fa"
+    )
+
+
+def test_resolve_url_worker_proxy_wins_over_url_prefix():
+    http = HttpClient(worker_proxy="https://worker.example/?url=", url_prefix="https://p.example/")
+
+    assert http.resolve_url("https://example.com/a") == (
+        "https://worker.example/?url=https%3A%2F%2Fexample.com%2Fa"
+    )
+
+
+def test_request_routes_through_worker_proxy(http_server):
+    http_server.route("GET", "/", text="ok")
+
+    with HttpClient(worker_proxy=f"{http_server.url}/?url=") as http:
+        response = http.request("GET", "https://example.com/thing")
+
+    assert response.text == "ok"
+    assert (
+        http_server.requests[-1]["path"] == f"/?url={quote('https://example.com/thing', safe='')}"
+    )
+
+
+def test_download_routes_through_worker_proxy(http_server, tmp_path):
+    http_server.route("GET", "/", text="bytes")
+    dest = tmp_path / "obj.bin"
+
+    with HttpClient(worker_proxy=f"{http_server.url}/?url=") as http:
+        assert http.download("https://example.com/thing", dest) == dest
+
+    assert dest.read_bytes() == b"bytes"
+
+
+def test_request_redirect_keeps_authorization_on_worker_host(http_server):
+    """A redirect the worker keeps on itself stays trusted ground."""
+    http_server.route("GET", "/", status=302, headers={"Location": "/next"})
+    http_server.route("GET", "/next", text="ok")
+
+    with HttpClient(
+        worker_proxy=f"{http_server.url}/?url=", headers={"Authorization": "LOW key:secret"}
+    ) as http:
+        response = http.request("GET", "https://example.com/thing")
+
+    assert response.text == "ok"
+    assert http_server.requests[-1]["headers"]["Authorization"] == "LOW key:secret"
+
+
+def test_download_aria2c_resolves_the_url_through_the_worker_proxy(monkeypatch, tmp_path):
+    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
+    calls: list[str] = []
+
+    def fake_download(url, dest, **kwargs):
+        calls.append(url)
+        Path(dest).write_bytes(b"x")
+        return Path(dest)
+
+    monkeypatch.setattr(aria2c, "download", fake_download)
+    http = HttpClient(worker_proxy="https://worker.example/?url=")
+
+    http.download("https://example.com/thing", tmp_path / "f")
+
+    assert calls == ["https://worker.example/?url=https%3A%2F%2Fexample.com%2Fthing"]
+
+
 # --- URL rewriting: [http] config -------------------------------------------
 
 
 def test_http_config_loads_prefix_and_hosts(tmp_path, monkeypatch):
     write_config(
         tmp_path,
-        '[http]\nproxy_prefix = "https://p.example/"\n\n[http.hosts]\n'
+        '[http]\nurl_prefix = "https://p.example/"\n\n[http.hosts]\n'
         '"example.com" = "mirror.example"\n',
         monkeypatch,
     )
 
     with HttpClient() as http:
-        assert http.proxy_prefix == "https://p.example/"
+        assert http.url_prefix == "https://p.example/"
         assert http.host_map == {"example.com": "mirror.example"}
         assert http.resolve_url("https://example.com/a") == "https://mirror.example/a"
         assert http.resolve_url("https://other.com/a") == ("https://p.example/https://other.com/a")
 
 
 def test_http_config_env_overrides_toml(tmp_path, monkeypatch):
-    write_config(tmp_path, '[http]\nproxy_prefix = "https://p.example/"\n', monkeypatch)
-    monkeypatch.setenv("PKIT_HTTP_PROXY_PREFIX", "https://env.example/")
+    write_config(tmp_path, '[http]\nurl_prefix = "https://p.example/"\n', monkeypatch)
+    monkeypatch.setenv("PKIT_HTTP_URL_PREFIX", "https://env.example/")
 
     with HttpClient() as http:
-        assert http.proxy_prefix == "https://env.example/"
+        assert http.url_prefix == "https://env.example/"
 
 
 def test_explicit_host_map_merges_over_config(tmp_path, monkeypatch):
@@ -344,10 +435,10 @@ def test_explicit_empty_host_map_disables_config_hosts(tmp_path, monkeypatch):
 
 
 def test_explicit_empty_prefix_disables_config_prefix(tmp_path, monkeypatch):
-    write_config(tmp_path, '[http]\nproxy_prefix = "https://p.example/"\n', monkeypatch)
+    write_config(tmp_path, '[http]\nurl_prefix = "https://p.example/"\n', monkeypatch)
 
-    with HttpClient(proxy_prefix="") as http:
-        assert http.proxy_prefix == ""
+    with HttpClient(url_prefix="") as http:
+        assert http.url_prefix == ""
         assert http.resolve_url("https://example.com/a") == "https://example.com/a"
 
 
@@ -358,7 +449,7 @@ def test_request_follows_relative_redirect_through_proxy(http_server):
     http_server.route("GET", "/https://example.com/red", status=302, headers={"Location": "/thing"})
     http_server.route("GET", "/thing", json={"ok": True})
 
-    with HttpClient(proxy_prefix=f"{http_server.url}/") as http:
+    with HttpClient(url_prefix=f"{http_server.url}/") as http:
         response = http.request("GET", "https://example.com/red")
 
     assert response.json() == {"ok": True}
@@ -371,7 +462,7 @@ def test_request_follows_absolute_redirect_through_proxy(http_server):
     )
     http_server.route("GET", "/https://b.com/thing", text="ok")
 
-    with HttpClient(proxy_prefix=http_server.url) as http:
+    with HttpClient(url_prefix=http_server.url) as http:
         response = http.request("GET", "https://a.com/red")
 
     assert response.text == "ok"
@@ -384,7 +475,7 @@ def test_request_redirect_303_switches_post_to_get(http_server):
     )
     http_server.route("GET", "/thing", json={"ok": True})
 
-    with HttpClient(proxy_prefix=http_server.url) as http:
+    with HttpClient(url_prefix=http_server.url) as http:
         response = http.request("POST", "https://example.com/red", data={"a": 1})
 
     assert response.json() == {"ok": True}
@@ -399,7 +490,7 @@ def test_request_redirect_307_keeps_post_method_and_body(http_server):
     )
     http_server.route("POST", "/thing", json={"ok": True})
 
-    with HttpClient(proxy_prefix=http_server.url) as http:
+    with HttpClient(url_prefix=http_server.url) as http:
         response = http.request("POST", "https://example.com/red", data={"a": "1"})
 
     assert response.json() == {"ok": True}
@@ -412,7 +503,7 @@ def test_request_redirect_too_many_hops_raises(http_server):
     http_server.route("GET", "/https://example.com/loop", status=302, headers={"Location": "/loop"})
     http_server.route("GET", "/loop", status=302, headers={"Location": "/loop"})
 
-    with HttpClient(proxy_prefix=http_server.url) as http, pytest.raises(HttpError) as exc:
+    with HttpClient(url_prefix=http_server.url) as http, pytest.raises(HttpError) as exc:
         http.request("GET", "https://example.com/loop")
 
     assert exc.value.status_code is None
@@ -481,7 +572,7 @@ def test_request_redirect_keeps_authorization_on_proxy_host(http_server):
 
     with HttpClient(
         host_map={"example.com": f"127.0.0.1:{http_server.port}"},
-        proxy_prefix=f"http://localhost:{http_server.port}",
+        url_prefix=f"http://localhost:{http_server.port}",
         headers={"Authorization": "LOW key:secret"},
     ) as http:
         response = http.request("GET", "http://example.com/thing")
@@ -490,7 +581,7 @@ def test_request_redirect_keeps_authorization_on_proxy_host(http_server):
     assert http_server.requests[-1]["headers"]["Authorization"] == "LOW key:secret"
 
 
-def test_request_redirect_with_hostless_proxy_prefix_drops_cross_host_auth(http_server):
+def test_request_redirect_with_hostless_url_prefix_drops_cross_host_auth(http_server):
     """A proxy prefix without a hostname cannot vouch for cross-host hops.
 
     The first URL is host-mapped (never proxied); the redirect target is a
@@ -507,7 +598,7 @@ def test_request_redirect_with_hostless_proxy_prefix_drops_cross_host_auth(http_
             "example.com": f"127.0.0.1:{http_server.port}",
             "mirror.example.com": f"localhost:{http_server.port}",
         },
-        proxy_prefix="opaque-prefix",
+        url_prefix="opaque-prefix",
         headers={"Authorization": "LOW key:secret"},
     ) as http:
         response = http.request("GET", "http://example.com/thing")
@@ -538,7 +629,7 @@ def test_request_redirect_drops_authorization_cross_host(http_server):
 
 def test_request_maps_transport_error_while_rewriting():
     # Port 1 on localhost is never listening: connection refused, no response.
-    with HttpClient(proxy_prefix="http://127.0.0.1:1") as http, pytest.raises(HttpError) as exc:
+    with HttpClient(url_prefix="http://127.0.0.1:1") as http, pytest.raises(HttpError) as exc:
         http.request("GET", "https://example.com/thing")
 
     assert exc.value.status_code is None
@@ -547,7 +638,7 @@ def test_request_maps_transport_error_while_rewriting():
 def test_request_maps_http_error_while_rewriting(http_server):
     http_server.route("GET", "/https://example.com/thing", status=500, text="exploded")
 
-    with HttpClient(proxy_prefix=http_server.url) as http, pytest.raises(HttpError) as exc:
+    with HttpClient(url_prefix=http_server.url) as http, pytest.raises(HttpError) as exc:
         http.request("GET", "https://example.com/thing")
 
     assert exc.value.status_code == 500
@@ -557,7 +648,7 @@ def test_request_maps_http_error_while_rewriting(http_server):
 def test_request_redirect_without_location_returns_response(http_server):
     http_server.route("GET", "/https://example.com/thing", status=302, text="stuck")
 
-    with HttpClient(proxy_prefix=http_server.url) as http:
+    with HttpClient(url_prefix=http_server.url) as http:
         response = http.request("GET", "https://example.com/thing")
 
     assert response.status_code == 302

@@ -1,8 +1,8 @@
 """One HTTP transport, one timeout, one error type.
 
 Callers map HttpError onto their own taxonomy; this module stays generic.
-URL rewriting lives here — a proxy prefix or a host map — so every caller
-(wayback, archive, meta imports) shares one implementation.
+URL rewriting lives here — a url prefix, a host map, or a worker proxy —
+so every caller (wayback, archive, meta imports) shares one implementation.
 
 The transport is the standard library (urllib.request): pkit has zero
 runtime dependencies. Two simplifications follow from that choice: bodies
@@ -13,15 +13,19 @@ in request(), rewriting configured or not, so one code path replays
 301/302/303 as GET, keeps method and body on 307/308, and applies one
 Authorization trust policy on every hop.
 
-proxy_prefix and host_map default to the [http] config section:
-proxy_prefix / PKIT_HTTP_PROXY_PREFIX and the [http.hosts] table. An
+url_prefix and host_map default to the [http] config section:
+url_prefix / PKIT_HTTP_URL_PREFIX and the [http.hosts] table. An
 explicitly passed value overrides the config; an empty one disables it.
+worker_proxy has no [http] default — it serves the one tool that wants
+it (wayback reads [wayback] worker_proxy), so it is set per client. Its
+value is the full prefix up to and including the query assignment
+("https://worker.example/?url="); the URL follows percent-encoded.
 
 Downloads pick their engine through downloader: "auto" (the default)
 uses aria2c when it is installed and falls back to this client; "http"
 or "aria2c" pin one. The default comes from [http] downloader /
 PKIT_HTTP_DOWNLOADER. The aria2c path resolves the URL through the same
-rewrite (mirror or proxy), passes this client's headers and user agent,
+rewrite (mirror, worker or prefix), passes this client's headers and user agent,
 and reports Progress samples from aria2c's own summary lines; the http
 path streams and computes them itself. A failure from either engine is
 one HttpError.
@@ -66,11 +70,11 @@ class HttpError(Exception):
 
 
 def _http_config() -> tuple[str, dict[str, str], str]:
-    """Load the [http] section: proxy_prefix, the [http.hosts] table, downloader."""
+    """Load the [http] section: url_prefix, the [http.hosts] table, downloader."""
     data = config.load()
     section = data.get("http")
     section = section if isinstance(section, dict) else {}
-    prefix = str(config.pick("PKIT_HTTP_PROXY_PREFIX", section.get("proxy_prefix"), ""))
+    prefix = str(config.pick("PKIT_HTTP_URL_PREFIX", section.get("url_prefix"), ""))
     hosts = section.get("hosts")
     hosts = hosts if isinstance(hosts, dict) else {}
     downloader = str(config.pick("PKIT_HTTP_DOWNLOADER", section.get("downloader"), "auto"))
@@ -168,11 +172,12 @@ def _encode_url(url: str) -> str:
 class HttpClient(Closeable):
     """Closeable stdlib transport with a default timeout and typed errors.
 
-    resolve_url rewrites every outgoing URL: a host_map match lands directly
-    on the configured mirror (the proxy prefix is never stacked on top of
-    it); every other URL is prefixed with proxy_prefix. Redirects are
-    always followed manually so each hop is rewritten and one auth policy
-    applies everywhere.
+    resolve_url rewrites every outgoing URL, one of three ways: a host_map
+    match lands directly on the configured mirror (nothing is stacked on
+    top of it); otherwise the worker proxy wraps the URL — percent-encoded
+    as one query value — when set, and every remaining URL is prefixed
+    with url_prefix. Redirects are always followed manually so each hop is
+    rewritten and one auth policy applies everywhere.
     """
 
     def __init__(
@@ -180,13 +185,14 @@ class HttpClient(Closeable):
         *,
         timeout: float | None = 120.0,
         headers: dict[str, str] | None = None,
-        proxy_prefix: str | None = None,
+        url_prefix: str | None = None,
         host_map: Mapping[str, str] | None = None,
+        worker_proxy: str = "",
         downloader: Downloader | None = None,
     ) -> None:
         cfg_prefix, cfg_hosts, cfg_downloader = _http_config()
-        if proxy_prefix is None:
-            proxy_prefix = cfg_prefix
+        if url_prefix is None:
+            url_prefix = cfg_prefix
         if host_map is None:
             hosts: dict[str, str] = cfg_hosts
         elif host_map:
@@ -196,8 +202,9 @@ class HttpClient(Closeable):
         if downloader is None:
             downloader = cfg_downloader
         self.timeout = timeout
-        self.proxy_prefix = proxy_prefix
+        self.url_prefix = url_prefix
         self.host_map = {str(key).lower(): str(value) for key, value in hosts.items()}
+        self.worker_proxy = worker_proxy
         self.downloader = downloader
         self._headers: dict[str, str] = {"User-Agent": f"pkit/{get_version()}"}
         if headers:
@@ -209,12 +216,15 @@ class HttpClient(Closeable):
         """No-op: each request owns its connection, released with its body."""
 
     def resolve_url(self, url: str) -> str:
-        """Rewrite one URL: a host_map match first, then the proxy prefix.
+        """Rewrite one URL: a host_map match first, then the worker proxy,
+        then the url prefix.
 
-        A host_map match already lands on a configured mirror, so the proxy
-        prefix is never applied on top of it. A URL that already carries the
-        prefix (as after a relative redirect) passes through unchanged, so
-        the rewrite stays idempotent.
+        A host_map match already lands on a configured mirror, so neither
+        proxy is stacked on top of it. The worker proxy wraps the whole URL
+        percent-encoded after its full prefix; a URL already on the worker
+        (as after a redirect it kept on itself) passes through unchanged. A
+        URL that already carries the url prefix (as after a relative
+        redirect) passes through unchanged, so the rewrite stays idempotent.
         """
         if self.host_map:
             parts = urlsplit(url)
@@ -223,8 +233,12 @@ class HttpClient(Closeable):
                 return urlunsplit(
                     (parts.scheme, self.host_map[host], parts.path, parts.query, parts.fragment)
                 )
-        if self.proxy_prefix:
-            prefix = self.proxy_prefix
+        if self.worker_proxy:
+            base = self.worker_proxy.partition("?")[0]
+            if not url.startswith(base):
+                return f"{self.worker_proxy}{quote(url, safe='')}"
+        if self.url_prefix:
+            prefix = self.url_prefix
             if not prefix.endswith(("/", "?", "=")):
                 prefix += "/"
             if not url.startswith(prefix):
@@ -304,8 +318,8 @@ class HttpClient(Closeable):
         leaves the trusted hosts.
 
         Trusted hosts are the host_map entries (source hosts and mirrors)
-        and the proxy host itself: everything routed through the proxy
-        stays on the proxy.
+        and the proxy hosts themselves: everything routed through a proxy
+        stays on that proxy.
         """
         current_host = urlsplit(current).hostname
         target_host = urlsplit(target).hostname
@@ -313,8 +327,8 @@ class HttpClient(Closeable):
             return headers
         trusted = set(self.host_map)
         trusted.update(urlsplit(value).hostname or "" for value in self.host_map.values())
-        if self.proxy_prefix:
-            proxy_host = urlsplit(self.proxy_prefix).hostname
+        for proxy in (self.url_prefix, self.worker_proxy):
+            proxy_host = urlsplit(proxy).hostname
             if proxy_host:
                 trusted.add(proxy_host)
         if target_host in trusted:

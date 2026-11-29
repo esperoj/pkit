@@ -102,10 +102,20 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Internet Archive secret key (env {ENV_SECRET_KEY}).",
     )
     parser.add_argument(
-        "--proxy",
-        dest="proxy_prefix",
+        "--url-prefix",
+        dest="url_prefix",
         default=None,
-        help="Proxy prefix placed before canonical Wayback URLs (disables the mirror host).",
+        help="URL prefix placed before canonical Wayback URLs (disables the mirror host and worker proxy).",
+    )
+    parser.add_argument(
+        "--worker-proxy",
+        dest="worker_proxy",
+        default=None,
+        help=(
+            "Worker proxy prefix wrapping canonical Wayback URLs percent-encoded,"
+            " ending with the query assignment, e.g. 'https://worker.example/?url='"
+            " (env PKIT_WAYBACK_WORKER_PROXY, [wayback] worker_proxy; disables the mirror host)."
+        ),
     )
     parser.add_argument(
         "--host",
@@ -190,6 +200,19 @@ def _add_cdx_common(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
 
 
+def _make_client(args: argparse.Namespace) -> WaybackClient:
+    """One client from the parsed tool options — every command builds the same."""
+    return WaybackClient(
+        api_key=args.api_key,
+        api_secret=args.api_secret,
+        url_prefix=args.url_prefix,
+        worker_proxy=args.worker_proxy,
+        host=args.host,
+        lock_file=args.lock_file,
+        timeout=args.timeout,
+    )
+
+
 def _save(args: argparse.Namespace) -> int:
     url = None if args.url == "-" else args.url
     # If URL is provided, stdin is ignored; omitted or '-', read one line.
@@ -200,14 +223,7 @@ def _save(args: argparse.Namespace) -> int:
         return fail("No target URL provided.", exit_code=EXIT_USAGE)
 
     opts = SaveOptions(**{name: getattr(args, name) for name in _OPTION_FIELDS})
-    with WaybackClient(
-        api_key=args.api_key,
-        api_secret=args.api_secret,
-        proxy_prefix=args.proxy_prefix,
-        host=args.host,
-        lock_file=args.lock_file,
-        timeout=args.timeout,
-    ) as client:
+    with _make_client(args) as client:
         try:
             result = client.save_url(url, opts=opts)
         except WaybackError as exc:
@@ -240,14 +256,7 @@ def _cdx_report(args: argparse.Namespace, *, distinct: bool = False) -> int:
     url = _target_url(args)
     if url is None:
         return fail("No target URL provided.", exit_code=EXIT_USAGE)
-    with WaybackClient(
-        api_key=args.api_key,
-        api_secret=args.api_secret,
-        proxy_prefix=args.proxy_prefix,
-        host=args.host,
-        lock_file=args.lock_file,
-        timeout=args.timeout,
-    ) as client:
+    with _make_client(args) as client:
         try:
             captures = client.cdx(
                 url,
@@ -275,14 +284,7 @@ def _cdx_export(args: argparse.Namespace) -> int:
     url = _target_url(args)
     if url is None:
         return fail("No target URL provided.", exit_code=EXIT_USAGE)
-    with WaybackClient(
-        api_key=args.api_key,
-        api_secret=args.api_secret,
-        proxy_prefix=args.proxy_prefix,
-        host=args.host,
-        lock_file=args.lock_file,
-        timeout=args.timeout,
-    ) as client:
+    with _make_client(args) as client:
         try:
             captures = client.cdx(
                 url,

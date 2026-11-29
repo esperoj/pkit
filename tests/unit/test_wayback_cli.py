@@ -211,6 +211,44 @@ def test_cli_host_flag_reaches_client(run_cli, patch_save_url, monkeypatch):
     assert captured["host"] == "mirror.example"
 
 
+def test_cli_url_prefix_flag_reaches_client(run_cli, patch_save_url, monkeypatch):
+    """--url-prefix flows into WaybackClient(url_prefix=...)."""
+    captured: dict[str, object] = {}
+
+    class SpyClient(WaybackClient):
+        def __init__(self, **kwargs) -> None:
+            captured.update(kwargs)
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr("pkit.wayback.cli.WaybackClient", SpyClient)
+    patch_save_url(success_result)
+    code, _out, err = run_cli(
+        main, ["--url-prefix", "https://proxy.example/", *save_cmd("http://example.com")]
+    )
+
+    assert code == 0, err
+    assert captured["url_prefix"] == "https://proxy.example/"
+
+
+def test_cli_worker_proxy_flag_reaches_client(run_cli, patch_save_url, monkeypatch):
+    """--worker-proxy flows into WaybackClient(worker_proxy=...)."""
+    captured: dict[str, object] = {}
+
+    class SpyClient(WaybackClient):
+        def __init__(self, **kwargs) -> None:
+            captured.update(kwargs)
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr("pkit.wayback.cli.WaybackClient", SpyClient)
+    patch_save_url(success_result)
+    code, _out, err = run_cli(
+        main, ["--worker-proxy", "https://worker.example/?url=", *save_cmd("http://example.com")]
+    )
+
+    assert code == 0, err
+    assert captured["worker_proxy"] == "https://worker.example/?url="
+
+
 def test_cli_help_lists_host(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
@@ -218,7 +256,9 @@ def test_cli_help_lists_host(capsys):
     out = capsys.readouterr().out
     assert "--host" in out
     assert "PKIT_WAYBACK_HOST" in out
-    assert "--proxy" in out
+    assert "--url-prefix" in out
+    assert "--worker-proxy" in out
+    assert "PKIT_WAYBACK_WORKER_PROXY" in out
 
 
 # --- cdx query / list / export ------------------------------------------------

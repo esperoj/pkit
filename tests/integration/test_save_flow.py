@@ -1,7 +1,8 @@
 """The wayback save flow over a real local HTTP server.
 
-The CLI talks to a genuine http.server through --proxy, so authentication
-headers, form bodies and status mapping all cross the wire for real.
+The CLI talks to a genuine http.server through --url-prefix, so
+authentication headers, form bodies and status mapping all cross the
+wire for real.
 """
 
 import json
@@ -15,7 +16,7 @@ from pkit.lib.http import Response
 from pkit.wayback.cli import main
 from pkit.wayback.client import BASE_URL, DEFAULT_HOST, WaybackClient
 
-# Request path the local server sees behind --proxy (e.g. /https://web.archive.org/save).
+# Request path the local server sees behind --url-prefix (e.g. /https://web.archive.org/save).
 WB = f"/{BASE_URL}"
 
 
@@ -42,7 +43,7 @@ def test_cli_save_success(run_cli, http_server, disable_sleep):
 
     code, out, err = run_cli(
         main,
-        ["--proxy", f"{http_server.url}/", *save_cmd("http://example.com")],
+        ["--url-prefix", f"{http_server.url}/", *save_cmd("http://example.com")],
     )
 
     assert code == 0, err
@@ -59,7 +60,7 @@ def test_cli_save_sends_credentials_and_form(run_cli, http_server, disable_sleep
             "cli-key",
             "--secret",
             "cli-secret",
-            "--proxy",
+            "--url-prefix",
             f"{http_server.url}/",
             *save_cmd("--capture-all", "--no-email", "http://example.com"),
         ],
@@ -80,7 +81,7 @@ def test_cli_save_json_success(run_cli, http_server, disable_sleep):
 
     code, out, err = run_cli(
         main,
-        ["--proxy", f"{http_server.url}/", *save_cmd("--json", "http://example.com")],
+        ["--url-prefix", f"{http_server.url}/", *save_cmd("--json", "http://example.com")],
     )
 
     assert code == 0, err
@@ -97,7 +98,7 @@ def test_cli_auth_error(run_cli, http_server, disable_sleep):
 
     code, out, err = run_cli(
         main,
-        ["--proxy", f"{http_server.url}/", *save_cmd("http://example.com")],
+        ["--url-prefix", f"{http_server.url}/", *save_cmd("http://example.com")],
     )
 
     assert code == EXIT_USAGE
@@ -111,7 +112,7 @@ def test_cli_rate_limit_error(run_cli, http_server, disable_sleep):
 
     code, out, err = run_cli(
         main,
-        ["--proxy", f"{http_server.url}/", *save_cmd("http://example.com")],
+        ["--url-prefix", f"{http_server.url}/", *save_cmd("http://example.com")],
     )
 
     assert code == EXIT_TEMPFAIL
@@ -125,7 +126,7 @@ def test_cli_server_error(run_cli, http_server, disable_sleep):
 
     code, out, err = run_cli(
         main,
-        ["--proxy", f"{http_server.url}/", *save_cmd("http://example.com")],
+        ["--url-prefix", f"{http_server.url}/", *save_cmd("http://example.com")],
     )
 
     assert code == EXIT_ERROR
@@ -139,7 +140,7 @@ def test_cli_missing_job_id(run_cli, http_server, disable_sleep):
 
     code, out, err = run_cli(
         main,
-        ["--proxy", f"{http_server.url}/", *save_cmd("http://example.com")],
+        ["--url-prefix", f"{http_server.url}/", *save_cmd("http://example.com")],
     )
 
     assert code == EXIT_ERROR
@@ -154,7 +155,7 @@ def test_cli_job_failure(run_cli, http_server, disable_sleep):
 
     code, out, err = run_cli(
         main,
-        ["--proxy", f"{http_server.url}/", *save_cmd("http://example.com")],
+        ["--url-prefix", f"{http_server.url}/", *save_cmd("http://example.com")],
     )
 
     assert code == EXIT_ERROR
@@ -168,7 +169,7 @@ def test_cli_json_error_stdout_empty(run_cli, http_server, disable_sleep):
 
     code, out, err = run_cli(
         main,
-        ["--proxy", f"{http_server.url}/", *save_cmd("--json", "http://example.com")],
+        ["--url-prefix", f"{http_server.url}/", *save_cmd("--json", "http://example.com")],
     )
 
     assert code == EXIT_ERROR
@@ -183,7 +184,7 @@ def test_sdk_save_success(http_server, disable_sleep):
         api_key="k",
         api_secret="s",
         lock_file="",
-        proxy_prefix=f"{http_server.url}/",
+        url_prefix=f"{http_server.url}/",
     ) as client:
         result = client.save_url("http://example.com")
 

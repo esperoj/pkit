@@ -366,7 +366,12 @@ def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     aria2c path (tests that want it enable it explicitly).
     """
     monkeypatch.setenv("PKIT_CONFIG", str(tmp_path / "isolated-config.toml"))
-    for key in ("PKIT_HTTP_PROXY_PREFIX", "PKIT_WAYBACK_HOST", "PKIT_HTTP_DOWNLOADER"):
+    for key in (
+        "PKIT_HTTP_URL_PREFIX",
+        "PKIT_HTTP_DOWNLOADER",
+        "PKIT_WAYBACK_HOST",
+        "PKIT_WAYBACK_WORKER_PROXY",
+    ):
         monkeypatch.delenv(key, raising=False)
     # aria2c pinned off the same way — the module-local which() binding, so
     # the real shutil.which stays intact for every other user.

@@ -59,9 +59,13 @@ class WaybackBackend(Closeable):
         owned = (client is None, http is None)
         self._client = client if client is not None else wayback_client.WaybackClient()
         if http is None:
-            # Downloads share the client's mirror rewrite (and the [http]
-            # config), but never its SPN2 Authorization headers.
-            http = HttpClient(host_map=self._client.host_map)
+            # Downloads share the client's URL rewriting (mirror host or
+            # either proxy), but never its SPN2 Authorization headers.
+            http = HttpClient(
+                url_prefix=self._client.url_prefix or None,
+                worker_proxy=self._client.worker_proxy,
+                host_map=self._client.host_map,
+            )
         self._http = http
         self._owned = owned
 

@@ -88,7 +88,7 @@ personal scale honest.
 | ~lib/*~                       | Tool-agnostic only; general wrappers (~aria2c~, ~rclone~) live beside it; scripts may import ~pkit.lib~ directly |
 | External-tool wrappers        | ~lib/aria2c.py~ and ~lib/rclone.py~ wrap the CLI; ~archive/rclone.py~ only adapts rows/Hashes onto them |
 | Wikidata                       | Stays in ~pkit.meta~: it maps onto record models, so it is not a lib wrapper |
-| URL rewriting                 | Only in ~lib/http.py~ (~proxy_prefix~, ~host_map~); SDKs return canonical URLs |
+| URL rewriting                 | Only in ~lib/http.py~ (~url_prefix~, ~host_map~, ~worker_proxy~); SDKs return canonical URLs |
 | Version                       | Lives in ~pyproject.toml~; ~pkit.version.get_version()~ reads the installed metadata |
 | Version bumps                 | Via ~make bump VERSION=x.y.z~ / ~make release VERSION=x.y.z~; never by hand |
 

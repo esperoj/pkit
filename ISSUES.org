@@ -107,9 +107,31 @@
     one declared downward edge is archive -> meta (the location log lives in the records database).
     =tests/unit/test_boundaries.py= asserts the import rules, so the split stays possible without
     paying for it. Lifting a part out later is a directory move plus its own pyproject.
-* TODO Add crow ci workflow with cache for codefloe
-* TODO Add worker proxy into http lib and use https://sjc-proxy.esperoj.workers.dev/?url=encode url
-the idea is to use this proxy for wayback which add it to http instance
-What i mean is http lib now aside from adding prefix and replace host it also has option to use worker proxy too.
-However i only want to use this proxy for wayback so wayback should read it from config and create new instance with this config
-Change config and naming too we now have url prefix, host replace map, and worker proxy instead of the old proxy prefix which sound weird.
+* DONE Add crow ci workflow with cache for codefloe
+  - Decision: =.crow/ci.yaml=, ported from the GitHub job (matrix 3.13/3.14/3.15, make dev +
+    make check). Caches follow the example workflow's pattern: the apt archive cache
+    (=Dir::Cache::archives=, keyed on the file itself — the package set changes only when the
+    file does) and the pip cache (=PIP_CACHE_DIR= under the workspace, keyed on the locked
+    =requirements-dev.txt= with an ={{ arch }}= =restore_keys= fallback), so a warm run
+    downloads only the apt index lists. python:X-slim ships no make/git and the suite runs
+    the scripts for real, so the apt line installs =make git parallel zstd age= (all trixie
+    main); the mirror =cr.codefloe.com/docker.io/library/python:${PYTHON}-slim= carries the
+    matrix.
+* DONE Add worker proxy into http lib and use https://sjc-proxy.esperoj.workers.dev/?url=encode url
+  - the idea is to use this proxy for wayback which add it to http instance
+  - What i mean is http lib now aside from adding prefix and replace host it also has option to use worker proxy too.
+  - However i only want to use this proxy for wayback so wayback should read it from config and create new instance with this config
+  - Change config and naming too we now have url prefix, host replace map, and worker proxy instead of the old proxy prefix which sound weird.
+  - Decision: =HttpClient= now owns three rewrites — =url_prefix= (renamed from =proxy_prefix=,
+    =[http] url_prefix= / =PKIT_HTTP_URL_PREFIX=), =host_map= and the new =worker_proxy=
+    (constructor-only, no =[http]= default: it is wayback's, not everyone's). =resolve_url=
+    order: host_map match first (nothing stacked), then the worker wrap — the whole URL
+    percent-encoded after the full prefix, which must end with the query assignment
+    (="https://sjc-proxy.esperoj.workers.dev/?url="=) — then the url prefix; redirects
+    staying on the worker (or the prefix) pass through unchanged, and the worker host joins
+    the trusted hosts so =Authorization= survives hops it vouches for. =WaybackClient= reads
+    =[wayback] worker_proxy= / =PKIT_WAYBACK_WORKER_PROXY=, builds its owned =HttpClient=
+    with it (=~--worker-proxy~= CLI flag too; mirror host and either proxy are mutually
+    exclusive, and an explicit =--url-prefix= wins over the configured worker proxy).
+    =WaybackBackend.fetch= downloads now share the client's rewrite (mirror or either
+    proxy), never its SPN2 Authorization.

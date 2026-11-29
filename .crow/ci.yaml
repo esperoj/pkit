@@ -1,0 +1,45 @@
+# CI — ported from .github/workflows/ci.yml (job: ci, matrix: 3.13/3.14/3.15).
+#
+# Speed: apt downloads come from the archive cache (the .debs — the index
+# lists still update), and pip draws every wheel from a cache keyed on the
+# locked requirements, so a warm run downloads almost nothing.
+
+when:
+  - event: pull_request
+  - event: push
+    branch: ${CI_REPO_DEFAULT_BRANCH}
+
+matrix:
+  include:
+    - PYTHON: "3.13"
+    - PYTHON: "3.14"
+    - PYTHON: "3.15"
+
+labels:
+  platform: linux/amd64
+
+cache:
+  - key: 'apt-{{ arch }}-{{ checksum ".crow/ci.yaml" }}'
+    restore_keys: ["apt-{{ arch }}-"]
+    paths: [".cache/apt"]
+  # requirements-dev.txt is the locked set the whole install draws from.
+  - key: 'pip-{{ arch }}-{{ checksum "requirements-dev.txt" }}'
+    restore_keys: ["pip-{{ arch }}-"]
+    paths: [".cache/pip"]
+
+steps:
+  "Check (ruff, pytest, ty)":
+    image: cr.codefloe.com/docker.io/library/python:${PYTHON}-slim
+    environment:
+      PIP_CACHE_DIR: ${CI_WORKSPACE}/.cache/pip
+    commands:
+      - export APT_CACHE="$CI_WORKSPACE/.cache/apt"
+      - mkdir -p "$APT_CACHE/partial"
+      - apt-get -o Dir::Cache::archives="$APT_CACHE" update -qq
+      # make: the check targets; git: the meta-diff-fzf tests; parallel,
+      # zstd, age: the scripts the suite exercises for real.
+      - >-
+        apt-get -o Dir::Cache::archives="$APT_CACHE" install -y -qq
+        --no-install-recommends make git parallel zstd age
+      - make dev
+      - make check

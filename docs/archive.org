@@ -124,19 +124,21 @@ wayback_url = "https://files.example.com"
 
 [wayback]
 host = "archive.esperoj.eu.org"   # mirror rewriting web.archive.org requests
+worker_proxy = ""                 # or wrap wayback URLs in a worker proxy, ".../?url="
 
 [http]
-proxy_prefix = ""                 # or route all rewritten hosts through a proxy
+url_prefix = ""                   # or route all rewritten hosts through a proxy
 downloader = "auto"               # auto | aria2c | http (auto prefers aria2c)
 
 [http.hosts]
 "web.archive.org" = "archive.esperoj.eu.org"
 #+end_src
 
-~PKIT_ARCHIVE_WAYBACK_URL~, ~PKIT_WAYBACK_HOST~, ~PKIT_HTTP_PROXY_PREFIX~ and
-~PKIT_HTTP_DOWNLOADER~ override them. Stored ~wayback:~ locations are always
-canonical ~https://web.archive.org/...~ URLs; the mirror host or proxy only
-rewrites requests at the transport layer (see [[file:wayback.org][docs/wayback.org]]).
+~PKIT_ARCHIVE_WAYBACK_URL~, ~PKIT_WAYBACK_HOST~, ~PKIT_WAYBACK_WORKER_PROXY~,
+~PKIT_HTTP_URL_PREFIX~ and ~PKIT_HTTP_DOWNLOADER~ override them. Stored
+~wayback:~ locations are always canonical ~https://web.archive.org/...~ URLs;
+the mirror host or either proxy only rewrites requests at the transport layer
+(see [[file:wayback.org][docs/wayback.org]]).
 
 Staging uses the rclone remote ~pkit-archive:~ (invoked through
 ~pkit.lib.rclone~). Staging is *temporary and never registered as a location* —
