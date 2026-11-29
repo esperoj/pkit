@@ -21,6 +21,12 @@ it (wayback reads [wayback] worker_proxy), so it is set per client. Its
 value is the full prefix up to and including the query assignment
 ("https://worker.example/?url="); the URL follows percent-encoded.
 
+The three rewrites compose; they do not exclude each other. resolve_url
+applies the host_map first — which host serves the URL — then one
+transport carries the rewritten URL: the worker proxy wraps it (the
+whole URL percent-encoded as one query value) when set, otherwise the
+url_prefix is prepended.
+
 Downloads pick their engine through downloader: "auto" (the default)
 uses aria2c when it is installed and falls back to this client; "http"
 or "aria2c" pin one. The default comes from [http] downloader /
@@ -172,12 +178,12 @@ def _encode_url(url: str) -> str:
 class HttpClient(Closeable):
     """Closeable stdlib transport with a default timeout and typed errors.
 
-    resolve_url rewrites every outgoing URL, one of three ways: a host_map
-    match lands directly on the configured mirror (nothing is stacked on
-    top of it); otherwise the worker proxy wraps the URL — percent-encoded
-    as one query value — when set, and every remaining URL is prefixed
-    with url_prefix. Redirects are always followed manually so each hop is
-    rewritten and one auth policy applies everywhere.
+    resolve_url rewrites every outgoing URL in two composing steps: the
+    host_map first (which host serves the URL), then one transport — the
+    worker proxy wraps the rewritten URL, percent-encoded as one query
+    value, when set, and every other URL is prefixed with url_prefix.
+    Redirects are always followed manually so each hop is rewritten and
+    one auth policy applies everywhere.
     """
 
     def __init__(
@@ -216,27 +222,31 @@ class HttpClient(Closeable):
         """No-op: each request owns its connection, released with its body."""
 
     def resolve_url(self, url: str) -> str:
-        """Rewrite one URL: a host_map match first, then the worker proxy,
-        then the url prefix.
+        """Rewrite one URL: the host_map first, then one transport.
 
-        A host_map match already lands on a configured mirror, so neither
-        proxy is stacked on top of it. The worker proxy wraps the whole URL
-        percent-encoded after its full prefix; a URL already on the worker
-        (as after a redirect it kept on itself) passes through unchanged. A
-        URL that already carries the url prefix (as after a relative
-        redirect) passes through unchanged, so the rewrite stays idempotent.
+        A host_map match rewrites the host in place — the rewritten URL
+        then still travels through the worker proxy or the url prefix,
+        whichever transport is set: the rewrites compose, they never
+        exclude each other. The worker proxy wins over the url prefix
+        when both are set: it wraps the whole URL percent-encoded after
+        its full prefix, while a URL already on the worker (as after a
+        redirect it kept on itself) passes through unchanged. A URL that
+        already carries the url prefix (as after a relative redirect)
+        passes through unchanged, so the rewrite stays idempotent.
         """
         if self.host_map:
             parts = urlsplit(url)
             host = parts.hostname
             if host and host in self.host_map:
-                return urlunsplit(
+                url = urlunsplit(
                     (parts.scheme, self.host_map[host], parts.path, parts.query, parts.fragment)
                 )
         if self.worker_proxy:
             base = self.worker_proxy.partition("?")[0]
             if not url.startswith(base):
-                return f"{self.worker_proxy}{quote(url, safe='')}"
+                wrapped = quote(url, safe="")
+                return f"{self.worker_proxy}{wrapped}"
+            return url
         if self.url_prefix:
             prefix = self.url_prefix
             if not prefix.endswith(("/", "?", "=")):
@@ -317,16 +327,17 @@ class HttpClient(Closeable):
         """Headers for the next hop: Authorization is dropped when a redirect
         leaves the trusted hosts.
 
-        Trusted hosts are the host_map entries (source hosts and mirrors)
-        and the proxy hosts themselves: everything routed through a proxy
-        stays on that proxy.
+        Trusted hosts are the host_map keys and their mirror values' hosts
+        (the values are bare netlocs, so a leading // makes urlsplit read
+        one), and the proxy hosts themselves: everything routed through a
+        proxy stays on that proxy.
         """
         current_host = urlsplit(current).hostname
         target_host = urlsplit(target).hostname
         if not target_host or target_host == current_host:
             return headers
         trusted = set(self.host_map)
-        trusted.update(urlsplit(value).hostname or "" for value in self.host_map.values())
+        trusted.update(urlsplit(f"//{value}").hostname or "" for value in self.host_map.values())
         for proxy in (self.url_prefix, self.worker_proxy):
             proxy_host = urlsplit(proxy).hostname
             if proxy_host:

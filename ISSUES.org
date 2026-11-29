@@ -125,13 +125,23 @@
   - Decision: =HttpClient= now owns three rewrites — =url_prefix= (renamed from =proxy_prefix=,
     =[http] url_prefix= / =PKIT_HTTP_URL_PREFIX=), =host_map= and the new =worker_proxy=
     (constructor-only, no =[http]= default: it is wayback's, not everyone's). =resolve_url=
-    order: host_map match first (nothing stacked), then the worker wrap — the whole URL
+    order: the host_map rewrite first, then one transport — the worker wrap, the whole URL
     percent-encoded after the full prefix, which must end with the query assignment
-    (="https://sjc-proxy.esperoj.workers.dev/?url="=) — then the url prefix; redirects
+    (="https://sjc-proxy.esperoj.workers.dev/?url="=), or the url prefix; redirects
     staying on the worker (or the prefix) pass through unchanged, and the worker host joins
     the trusted hosts so =Authorization= survives hops it vouches for. =WaybackClient= reads
     =[wayback] worker_proxy= / =PKIT_WAYBACK_WORKER_PROXY=, builds its owned =HttpClient=
-    with it (=~--worker-proxy~= CLI flag too; mirror host and either proxy are mutually
-    exclusive, and an explicit =--url-prefix= wins over the configured worker proxy).
-    =WaybackBackend.fetch= downloads now share the client's rewrite (mirror or either
-    proxy), never its SPN2 Authorization.
+    with it (=~--worker-proxy~= CLI flag too; the mirror host composes with either
+    transport — the proxy wraps the mirrored URL — and an explicit =--url-prefix= wins
+    over the configured worker proxy). =WaybackBackend.fetch= downloads now share the
+    client's rewrite (mirror host and either proxy), never its SPN2 Authorization.
+  - Follow-up (host mapping composes with the transports): the first cut made the
+    rewrites exclusive — a =host_map= match bypassed both transports, and a configured
+    worker proxy zeroed the mirror host map, which (an empty map disabling the
+    =[http.hosts]= table) also wiped the shared host map. Now the host_map rewrite
+    (=~--host~= / =[wayback] host= and =[http.hosts]=, the wayback host winning for
+    =web.archive.org=) is applied first and the transport (worker proxy, else url
+    prefix) carries the rewritten URL; a canonical wayback host passes =host_map=None=
+    so =[http.hosts]= survives a worker proxy. =_hop_headers= trusted-host parsing was
+    also fixed — =urlsplit("mirror:port").hostname= is None for bare netlocs, so
+    configured mirrors never actually were trusted; a leading =//= reads the netloc.

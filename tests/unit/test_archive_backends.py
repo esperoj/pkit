@@ -403,10 +403,13 @@ class TestWaybackBackendRewriting:
     def test_owned_http_follows_injected_client_worker_proxy(self, fake_http):
         """Capture downloads reach the archive the same way the client does."""
         client = WaybackClient(
-            http=fake_http, lock_file="", worker_proxy="https://worker.example/?url="
+            http=fake_http,
+            lock_file="",
+            host="mirror.example",
+            worker_proxy="https://worker.example/?url=",
         )
         with WaybackBackend("manga", base_url="https://host", client=client) as backend:
-            assert backend._http.host_map == {}
+            assert backend._http.host_map == {"web.archive.org": "mirror.example"}
             assert backend._http.worker_proxy == "https://worker.example/?url="
         client.close()
 

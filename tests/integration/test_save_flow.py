@@ -2,7 +2,8 @@
 
 The CLI talks to a genuine http.server through --url-prefix, so
 authentication headers, form bodies and status mapping all cross the
-wire for real.
+wire for real. The default mirror host rewrite composes with the
+prefix: requests land on /<mirror>/... behind it.
 """
 
 import json
@@ -16,8 +17,10 @@ from pkit.lib.http import Response
 from pkit.wayback.cli import main
 from pkit.wayback.client import BASE_URL, DEFAULT_HOST, WaybackClient
 
-# Request path the local server sees behind --url-prefix (e.g. /https://web.archive.org/save).
-WB = f"/{BASE_URL}"
+# Request path the local server sees behind --url-prefix: the mirror host
+# rewrite is applied first, the prefix then carries the rewritten URL
+# (e.g. /https://archive.esperoj.eu.org/save).
+WB = f"/https://{DEFAULT_HOST}"
 
 
 def save_cmd(*args: str) -> list[str]:

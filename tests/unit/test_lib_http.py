@@ -269,12 +269,15 @@ def test_resolve_url_host_map_leaves_other_hosts_alone():
     assert http.resolve_url("https://other.com/a") == "https://other.com/a"
 
 
-def test_resolve_url_no_double_proxy_on_host_map_match():
+def test_resolve_url_prefix_carries_host_map_rewrite():
+    """The prefix transport carries the mirrored URL — they compose."""
     http = HttpClient(
         url_prefix="https://proxy.example.com/", host_map={"example.com": "mirror.example"}
     )
 
-    assert http.resolve_url("https://example.com/a") == "https://mirror.example/a"
+    assert http.resolve_url("https://example.com/a") == (
+        "https://proxy.example.com/https://mirror.example/a"
+    )
     assert http.resolve_url("https://other.com/a") == (
         "https://proxy.example.com/https://other.com/a"
     )
@@ -314,14 +317,41 @@ def test_resolve_url_worker_proxy_is_idempotent():
     assert http.resolve_url(once) == once
 
 
-def test_resolve_url_no_worker_on_host_map_match():
+def test_resolve_url_worker_wraps_host_map_rewrite():
+    """The worker proxy wraps the mirrored URL — they compose."""
     http = HttpClient(
         worker_proxy="https://worker.example/?url=", host_map={"example.com": "mirror.example"}
     )
 
-    assert http.resolve_url("https://example.com/a") == "https://mirror.example/a"
+    assert http.resolve_url("https://example.com/a") == (
+        "https://worker.example/?url=https%3A%2F%2Fmirror.example%2Fa"
+    )
     assert http.resolve_url("https://other.com/a") == (
         "https://worker.example/?url=https%3A%2F%2Fother.com%2Fa"
+    )
+
+
+def test_resolve_url_mirror_and_worker_is_idempotent():
+    http = HttpClient(
+        worker_proxy="https://worker.example/?url=", host_map={"example.com": "mirror.example"}
+    )
+
+    once = http.resolve_url("https://example.com/a")
+
+    assert http.resolve_url(once) == once
+
+
+def test_request_routes_through_host_map_then_worker(http_server):
+    http_server.route("GET", "/", text="ok")
+
+    with HttpClient(
+        worker_proxy=f"{http_server.url}/?url=", host_map={"example.com": "mirror.example"}
+    ) as http:
+        response = http.request("GET", "https://example.com/thing")
+
+    assert response.text == "ok"
+    assert http_server.requests[-1]["path"] == (
+        f"/?url={quote('https://mirror.example/thing', safe='')}"
     )
 
 
@@ -400,7 +430,9 @@ def test_http_config_loads_prefix_and_hosts(tmp_path, monkeypatch):
     with HttpClient() as http:
         assert http.url_prefix == "https://p.example/"
         assert http.host_map == {"example.com": "mirror.example"}
-        assert http.resolve_url("https://example.com/a") == "https://mirror.example/a"
+        assert http.resolve_url("https://example.com/a") == (
+            "https://p.example/https://mirror.example/a"
+        )
         assert http.resolve_url("https://other.com/a") == ("https://p.example/https://other.com/a")
 
 
@@ -432,6 +464,27 @@ def test_explicit_empty_host_map_disables_config_hosts(tmp_path, monkeypatch):
     with HttpClient(host_map={}) as http:
         assert http.host_map == {}
         assert http.resolve_url("https://example.com/a") == "https://example.com/a"
+
+
+def test_config_hosts_compose_with_worker_proxy(tmp_path, monkeypatch):
+    """The [http.hosts] map is applied and the worker proxy wraps the
+    rewritten URL — the rewrites compose, never exclude each other."""
+    write_config(
+        tmp_path,
+        '[http.hosts]\n"example.com" = "mirror.example"\n"other.com" = "other-mirror"\n',
+        monkeypatch,
+    )
+
+    with HttpClient(worker_proxy="https://worker.example/?url=") as http:
+        assert http.resolve_url("https://example.com/a") == (
+            "https://worker.example/?url=https%3A%2F%2Fmirror.example%2Fa"
+        )
+        assert http.resolve_url("https://other.com/a") == (
+            "https://worker.example/?url=https%3A%2F%2Fother-mirror%2Fa"
+        )
+        assert http.resolve_url("https://third.com/a") == (
+            "https://worker.example/?url=https%3A%2F%2Fthird.com%2Fa"
+        )
 
 
 def test_explicit_empty_prefix_disables_config_prefix(tmp_path, monkeypatch):
@@ -561,14 +614,14 @@ def test_request_redirect_keeps_authorization_across_configured_mirrors(http_ser
 
 
 def test_request_redirect_keeps_authorization_on_proxy_host(http_server):
-    """A mirror hop that lands on the proxy stays on trusted ground.
+    """A hop that stays on the proxy host stays on trusted ground.
 
-    The first URL is host-mapped (never proxied); the redirect target is not
-    mapped, so it is routed through the proxy — whose host is trusted.
+    The first URL is host-mapped and then rides the prefix proxy; the
+    redirect target resolves onto the same proxy host — trusted ground.
     """
-    proxied = f"/http://127.0.0.1:{http_server.port}/other"
-    http_server.route("GET", "/thing", status=302, headers={"Location": "/other"})
-    http_server.route("GET", proxied, text="ok")
+    mapped = f"/http://127.0.0.1:{http_server.port}/thing"
+    http_server.route("GET", mapped, status=302, headers={"Location": "/other"})
+    http_server.route("GET", "/other", text="ok")
 
     with HttpClient(
         host_map={"example.com": f"127.0.0.1:{http_server.port}"},
@@ -581,12 +634,12 @@ def test_request_redirect_keeps_authorization_on_proxy_host(http_server):
     assert http_server.requests[-1]["headers"]["Authorization"] == "LOW key:secret"
 
 
-def test_request_redirect_with_hostless_url_prefix_drops_cross_host_auth(http_server):
-    """A proxy prefix without a hostname cannot vouch for cross-host hops.
+def test_request_redirect_keeps_authorization_onto_configured_mirror(http_server):
+    """A hop onto another configured mirror's host is trusted ground.
 
-    The first URL is host-mapped (never proxied); the redirect target is a
-    second configured key, so it resolves onto a different mirror host. The
-    hostless prefix contributes no trusted host, so Authorization is gone.
+    mirror.example.com maps to a second netloc on the same server; the
+    canonical Location is itself a host_map key, so the target resolves
+    onto a different mirror host — trusted like every configured mirror.
     """
     http_server.route(
         "GET", "/thing", status=302, headers={"Location": "http://mirror.example.com/other"}
@@ -598,13 +651,12 @@ def test_request_redirect_with_hostless_url_prefix_drops_cross_host_auth(http_se
             "example.com": f"127.0.0.1:{http_server.port}",
             "mirror.example.com": f"localhost:{http_server.port}",
         },
-        url_prefix="opaque-prefix",
         headers={"Authorization": "LOW key:secret"},
     ) as http:
         response = http.request("GET", "http://example.com/thing")
 
     assert response.text == "ok"
-    assert "Authorization" not in http_server.requests[-1]["headers"]
+    assert http_server.requests[-1]["headers"]["Authorization"] == "LOW key:secret"
 
 
 def test_request_redirect_drops_authorization_cross_host(http_server):

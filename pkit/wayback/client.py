@@ -3,10 +3,12 @@
 This module is library-only. It should not know stdout/stderr or exit codes.
 Success returns structured dataclasses; failure raises typed exceptions.
 All HTTP goes through pkit.lib.http so the whole toolkit shares one
-session, timeout and error type. URL rewriting (mirror host, url prefix
-or worker proxy) is delegated to the HttpClient; every URL this client
-builds is canonical https://web.archive.org/..., and so are the results
-it returns.
+session, timeout and error type. URL rewriting is delegated to the
+HttpClient and composes: the mirror host ([wayback] host) rewrites
+web.archive.org onto the chosen host, then one transport (worker proxy
+or url prefix) carries the rewritten URL. Every URL this client builds
+is canonical https://web.archive.org/..., and so are the results it
+returns.
 """
 
 import fcntl
@@ -167,7 +169,7 @@ class WaybackClient(Closeable):
         self.host = cfg_host if host is None else host
         if self.url_prefix:
             # An explicit url prefix is the ad-hoc transport choice and wins
-            # over the configured worker proxy, like it wins over the mirror.
+            # over the configured worker proxy; the mirror host still applies.
             self.worker_proxy = ""
         elif worker_proxy is None:
             self.worker_proxy = cfg_worker_proxy
@@ -180,23 +182,27 @@ class WaybackClient(Closeable):
             headers = {"Accept": "application/json"}
             if self.api_key and self.api_secret:
                 headers["Authorization"] = f"LOW {self.api_key}:{self.api_secret}"
-            # A proxy (url prefix or worker) routes canonical URLs directly;
-            # no mirror rewrite on top. Without one, url_prefix=None leaves
-            # the shared [http] config in charge of non-wayback redirect hops.
+            # The mirror host and the transport compose: the map rewrites
+            # web.archive.org onto the chosen host, the proxy carries the
+            # rewritten URL. A canonical wayback host passes None so the
+            # shared [http.hosts] table still applies — the [wayback] host
+            # wins over it for web.archive.org when it names a mirror.
             http = HttpClient(
                 timeout=timeout,
                 headers=headers,
                 url_prefix=self.url_prefix or None,
                 worker_proxy=self.worker_proxy,
-                host_map=self.host_map,
+                host_map=self.host_map or None,
             )
         self._http = http
 
     @property
     def host_map(self) -> dict[str, str]:
-        """The host rewrite this client's transport applies to canonical URLs."""
-        if self.url_prefix or self.worker_proxy:
-            return {}
+        """The Wayback mirror rewrite, whatever transport carries the URLs.
+
+        Empty when the host is canonical ("web.archive.org" or "") — the
+        transport (worker proxy or url prefix) is then the only rewrite.
+        """
         return host_map_for(self.host)
 
     def close(self) -> None:

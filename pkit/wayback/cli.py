@@ -105,16 +105,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--url-prefix",
         dest="url_prefix",
         default=None,
-        help="URL prefix placed before canonical Wayback URLs (disables the mirror host and worker proxy).",
+        help="URL prefix placed before rewritten Wayback URLs (overrides the configured worker proxy).",
     )
     parser.add_argument(
         "--worker-proxy",
         dest="worker_proxy",
         default=None,
         help=(
-            "Worker proxy prefix wrapping canonical Wayback URLs percent-encoded,"
+            "Worker proxy prefix wrapping rewritten Wayback URLs percent-encoded,"
             " ending with the query assignment, e.g. 'https://worker.example/?url='"
-            " (env PKIT_WAYBACK_WORKER_PROXY, [wayback] worker_proxy; disables the mirror host)."
+            " (env PKIT_WAYBACK_WORKER_PROXY, [wayback] worker_proxy; the mirror host"
+            " rewrite is applied first)."
         ),
     )
     parser.add_argument(
