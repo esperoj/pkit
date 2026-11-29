@@ -113,7 +113,8 @@ that compose — never exclude each other:
 
 Redirects are always followed manually (rewriting or not): 301/302/303
 become GET, 307/308 keep method and body, and ~Authorization~ is dropped
-when a redirect leaves the trusted hosts (the mirrors or either proxy).
+when a redirect leaves the trusted hosts (the mirrors; a configured
+transport never leaves its own host, so proxy hops stay trusted).
 
 The same rewriting serves every ~HttpClient~ user (~WaybackBackend.fetch~
 downloads, Wikidata imports) through the shared ~[http]~ config:

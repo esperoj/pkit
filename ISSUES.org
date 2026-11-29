@@ -145,3 +145,13 @@
     so =[http.hosts]= survives a worker proxy. =_hop_headers= trusted-host parsing was
     also fixed — =urlsplit("mirror:port").hostname= is None for bare netlocs, so
     configured mirrors never actually were trusted; a leading =//= reads the netloc.
+  - Follow-up (CI green again, two findings): first, the Crow matrix exported =PYTHON=
+    as an environment variable, the Makefile honours a preset =PYTHON=
+    (=PYTHON ?= python3=), and =make dev= died on =3.13 -m venv .venv= — the matrix
+    variable is now =PYTHON_VERSION=. Second, the proxy hosts in the =_hop_headers=
+    trust set were dead code: with a transport configured, =resolve_url= carries every
+    hop onto the transport's own host, so the same-host check returns before the trust
+    set is even built (verified by driving 594 redirect-chain configurations through
+    =request()= — no cross-host hop ever occurred). The unreachable loop is removed;
+    proxy hops stay trusted through the same-host rule, unchanged.
+* TODO Default host wayback should not be archive.esperoj.eu.org

@@ -329,8 +329,9 @@ class HttpClient(Closeable):
 
         Trusted hosts are the host_map keys and their mirror values' hosts
         (the values are bare netlocs, so a leading // makes urlsplit read
-        one), and the proxy hosts themselves: everything routed through a
-        proxy stays on that proxy.
+        one). A configured transport needs no entry of its own: resolve_url
+        carries every hop onto the transport's own host, so the same-host
+        check below already keeps those hops trusted.
         """
         current_host = urlsplit(current).hostname
         target_host = urlsplit(target).hostname
@@ -338,10 +339,6 @@ class HttpClient(Closeable):
             return headers
         trusted = set(self.host_map)
         trusted.update(urlsplit(f"//{value}").hostname or "" for value in self.host_map.values())
-        for proxy in (self.url_prefix, self.worker_proxy):
-            proxy_host = urlsplit(proxy).hostname
-            if proxy_host:
-                trusted.add(proxy_host)
         if target_host in trusted:
             return headers
         hop = dict(headers)

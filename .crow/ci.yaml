@@ -10,10 +10,14 @@ when:
     branch: ${CI_REPO_DEFAULT_BRANCH}
 
 matrix:
+  # Named PYTHON_VERSION, never PYTHON: Crow exports each matrix value as
+  # an environment variable inside the step, and the Makefile honours a
+  # preset PYTHON (`PYTHON ?= python3`), so PYTHON="3.13" would make
+  # `make dev` run `3.13 -m venv .venv`.
   include:
-    - PYTHON: "3.13"
-    - PYTHON: "3.14"
-    - PYTHON: "3.15"
+    - PYTHON_VERSION: "3.13"
+    - PYTHON_VERSION: "3.14"
+    - PYTHON_VERSION: "3.15"
 
 labels:
   platform: linux/amd64
@@ -29,8 +33,9 @@ cache:
 
 steps:
   "Check (ruff, pytest, ty)":
-    image: cr.codefloe.com/docker.io/library/python:${PYTHON}-slim
+    image: cr.codefloe.com/docker.io/library/python:${PYTHON_VERSION}-slim
     environment:
+      DEBIAN_FRONTEND: noninteractive
       PIP_CACHE_DIR: ${CI_WORKSPACE}/.cache/pip
     commands:
       - export APT_CACHE="$CI_WORKSPACE/.cache/apt"
