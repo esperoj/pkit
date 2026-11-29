@@ -107,3 +107,9 @@
     one declared downward edge is archive -> meta (the location log lives in the records database).
     =tests/unit/test_boundaries.py= asserts the import rules, so the split stays possible without
     paying for it. Lifting a part out later is a directory move plus its own pyproject.
+* TODO Add crow ci workflow with cache for codefloe
+* TODO Add worker proxy into http lib and use https://sjc-proxy.esperoj.workers.dev/?url=encode url
+the idea is to use this proxy for wayback which add it to http instance
+What i mean is http lib now aside from adding prefix and replace host it also has option to use worker proxy too.
+However i only want to use this proxy for wayback so wayback should read it from config and create new instance with this config
+Change config and naming too we now have url prefix, host replace map, and worker proxy instead of the old proxy prefix which sound weird.
