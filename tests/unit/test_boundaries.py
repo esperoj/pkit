@@ -20,7 +20,8 @@ from pathlib import Path
 PKIT = Path(__file__).resolve().parents[2] / "pkit"
 
 # What each package may import from outside itself (own subpackages and a
-# bare `pkit` are always fine; relative imports are always fine).
+# bare `pkit` are always fine; relative imports resolve inside the module's
+# own package, so `from ..archive import x` cannot slip past as "relative").
 ALLOWED = {
     "lib": frozenset({"pkit.version"}),
     "meta": frozenset({"pkit.version", "pkit.lib"}),
@@ -38,24 +39,37 @@ def _prefix(name: str) -> str:
     return ".".join(parts[:2]) if parts[0] == "pkit" and len(parts) > 1 else parts[0]
 
 
-def _pkit_imports(module: ast.Module) -> set[str]:
-    """Every absolute pkit import in one parsed module, as prefixes."""
+def _pkit_imports(module: ast.Module, package_parts: tuple[str, ...]) -> set[str]:
+    """Every pkit import in one parsed module, as prefixes.
+
+    package_parts is the module's package below pkit ("" for root modules,
+    ("meta",) for pkit/meta/*, ("meta", "wikidata") for its subpackage), so
+    relative imports resolve to the absolute modules they name.
+    """
     found: set[str] = set()
     for node in ast.walk(module):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.split(".")[0] == "pkit":
                     found.add(_prefix(alias.name))
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and node.level == 0
-            and node.module
-            and node.module.split(".")[0] == "pkit"
-        ):
-            found.add(_prefix(node.module))
-            if node.module == "pkit":
-                for alias in node.names:  # from pkit import archive, meta, ...
-                    found.add(_prefix(f"pkit.{alias.name}"))
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                # One dot is the module's own package; each extra dot climbs.
+                base = ["pkit", *package_parts]
+                if len(base) < node.level:
+                    continue  # climbs past pkit: broken at import time anyway
+                for _ in range(node.level - 1):
+                    base.pop()
+                target = ".".join([*base, node.module]) if node.module else ".".join(base)
+                found.add(_prefix(target))
+                if target == "pkit":
+                    for alias in node.names:  # from .. import archive, meta, ...
+                        found.add(_prefix(f"pkit.{alias.name}"))
+            elif node.module and node.module.split(".")[0] == "pkit":
+                found.add(_prefix(node.module))
+                if node.module == "pkit":
+                    for alias in node.names:  # from pkit import archive, meta, ...
+                        found.add(_prefix(f"pkit.{alias.name}"))
     return found
 
 
@@ -68,7 +82,8 @@ def _violations() -> list[str]:
         if rel.name in WIRING and len(parts) == 1:
             continue
         allowed = ALLOWED.get(package, frozenset()) | {f"pkit.{package}"} | {"pkit"}
-        illegal = sorted(_pkit_imports(ast.parse(path.read_text(encoding="utf-8"))) - allowed)
+        parsed = ast.parse(path.read_text(encoding="utf-8"))
+        illegal = sorted(_pkit_imports(parsed, parts[:-1]) - allowed)
         if illegal:
             issues.append(f"{rel}: imports {illegal}")
     return issues
@@ -81,4 +96,4 @@ def test_pkit_layering():
 
 def test_pkit_version_is_a_leaf():
     """pkit.version imports nothing from pkit — the kernel may lean on it."""
-    assert _pkit_imports(ast.parse((PKIT / "version.py").read_text(encoding="utf-8"))) == set()
+    assert _pkit_imports(ast.parse((PKIT / "version.py").read_text(encoding="utf-8")), ()) == set()

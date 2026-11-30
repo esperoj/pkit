@@ -26,7 +26,7 @@ Tool options come before the command; command options after it.
 | ~--secret~, ~--api-secret~ | ~$INTERNET_ARCHIVE_SECRET_KEY~ | Secret key                             |
 | ~--url-prefix~       | none                            | URL prefix placed before rewritten Wayback URLs; overrides the configured worker proxy |
 | ~--worker-proxy~    | ~[wayback] worker_proxy~        | Worker proxy prefix wrapping rewritten Wayback URLs percent-encoded; the mirror host rewrite is applied first |
-| ~--host~             | ~[wayback] host~                | Mirror host rewriting ~web.archive.org~; ~web.archive.org~ or ~''~ means canonical |
+| ~--host~             | ~[wayback] host~                | Opt-in mirror host rewriting ~web.archive.org~; default ~web.archive.org~ (or ~''~) means canonical |
 | ~--lock-file~        | ~/tmp/spn2_submit.lock~         | Serializes SPN2 submissions; ~''~ disables |
 | ~--timeout~          | 120                             | HTTP timeout in seconds                   |
 
@@ -38,7 +38,7 @@ Save options (each has a ~--no-~ counterpart):
 | ~--capture-outlinks~ | off    | Capture outgoing links                     |
 | ~--email~           | on      | Email notification when the job completes  |
 | ~--force-get~       | on      | Force GET instead of HEAD                  |
-| ~--skip-first~      | on      | Skip if the URL was recently saved         |
+| ~--skip-first~      | off     | Skip if the URL was recently saved         |
 | ~--json~            | off     | Output JSON                                |
 
 * cdx — read the index
@@ -93,14 +93,16 @@ portable across machines. Requests are rewritten only at the transport
 layer, inside ~pkit.lib.http.HttpClient~ (~resolve_url~), in two steps
 that compose — never exclude each other:
 
-1. The *host map* decides which host serves the URL. By default
-   ~web.archive.org~ maps to the mirror host ~archive.esperoj.eu.org~;
-   configure it with ~--host~ / ~$PKIT_WAYBACK_HOST~ / ~[wayback] host~.
+1. The *host map* decides which host serves the URL. The default is the
+   canonical ~web.archive.org~ — no rewrite; an opt-in mirror host
+   (e.g. ~archive.esperoj.eu.org~) rewrites ~web.archive.org~ onto it.
+   Configure it with ~--host~ / ~$PKIT_WAYBACK_HOST~ / ~[wayback] host~;
    ~--host web.archive.org~ or ~--host ''~ means canonical — the shared
    ~[http.hosts]~ entry for ~web.archive.org~ then applies.
 2. One *transport* carries the rewritten URL (never both at once):
    - ~--worker-proxy W~ wraps the whole URL percent-encoded after ~W~,
-     which must end with the query assignment: with the default mirror,
+     which must end with the query assignment: with the mirror
+     ~archive.esperoj.eu.org~ configured,
      ~https://sjc-proxy.esperoj.workers.dev/?url=~ turns
      ~https://web.archive.org/save~ into
      ~https://sjc-proxy.esperoj.workers.dev/?url=https%3A%2F%2Farchive.esperoj.eu.org%2Fsave~.
@@ -127,11 +129,12 @@ url_prefix = "https://proxy.example.com"    # PKIT_HTTP_URL_PREFIX
 "web.archive.org" = "my-mirror.example.com"  # source host -> target host
 
 [wayback]
-host = "archive.esperoj.eu.org"              # PKIT_WAYBACK_HOST
+host = "archive.esperoj.eu.org"              # PKIT_WAYBACK_HOST (opt-in mirror)
 worker_proxy = "https://sjc-proxy.esperoj.workers.dev/?url="  # PKIT_WAYBACK_WORKER_PROXY
 #+end_src
 
 An explicitly passed ~url_prefix~/~host_map~ overrides the ~[http]~
-config, and an empty one (~""~/~{}~) disables it; the Wayback mirror host
-wins over a ~[http.hosts]~ entry for ~web.archive.org~ when it names a
-mirror, and everything composes with the worker proxy.
+config, and an empty one (~""~/~{}~) disables it; a configured Wayback
+mirror host wins over a ~[http.hosts]~ entry for ~web.archive.org~
+(default: neither is set and requests stay canonical), and everything
+composes with the worker proxy.

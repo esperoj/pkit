@@ -94,16 +94,22 @@ def _load(args: argparse.Namespace) -> int:
 
 
 def _validate(_: argparse.Namespace) -> int:
-    with MetaDB(readonly=True) as db:
-        issues = db.validate()
+    try:
+        with MetaDB(readonly=True) as db:
+            issues = db.validate()
+    except (OSError, ValueError) as exc:
+        return fail(str(exc), exit_code=EXIT_USAGE)
     for issue in issues:
         print(issue)
     return EXIT_OK if not issues else EXIT_ERROR
 
 
 def _migrate(_: argparse.Namespace) -> int:
-    with MetaDB() as db:
-        applied = db.applied_migrations
+    try:
+        with MetaDB() as db:
+            applied = db.applied_migrations
+    except (OSError, ValueError) as exc:
+        return fail(str(exc), exit_code=EXIT_USAGE)
     for name in applied:
         print(name)
     return EXIT_OK

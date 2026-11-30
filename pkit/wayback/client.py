@@ -4,7 +4,7 @@ This module is library-only. It should not know stdout/stderr or exit codes.
 Success returns structured dataclasses; failure raises typed exceptions.
 All HTTP goes through pkit.lib.http so the whole toolkit shares one
 session, timeout and error type. URL rewriting is delegated to the
-HttpClient and composes: the mirror host ([wayback] host) rewrites
+HttpClient and composes: an opt-in mirror host ([wayback] host) rewrites
 web.archive.org onto the chosen host, then one transport (worker proxy
 or url prefix) carries the rewritten URL. Every URL this client builds
 is canonical https://web.archive.org/..., and so are the results it
@@ -25,7 +25,9 @@ from pkit.lib import Closeable, config
 from pkit.lib.http import HttpClient, HttpError
 
 BASE_URL = "https://web.archive.org"
-DEFAULT_HOST = "archive.esperoj.eu.org"
+# The canonical host is the default: a mirror is opt-in per machine
+# (--host / PKIT_WAYBACK_HOST / [wayback] host), never baked into the library.
+DEFAULT_HOST = "web.archive.org"
 DEFAULT_LOCK_FILE = "/tmp/spn2_submit.lock"
 ENV_ACCESS_KEY = "INTERNET_ARCHIVE_ACCESS_KEY"
 ENV_SECRET_KEY = "INTERNET_ARCHIVE_SECRET_KEY"

@@ -146,6 +146,28 @@ def test_migrate_enables_wal_best_effort(tmp_path, migrations):
     assert mode == "wal"
 
 
+def test_migrate_on_readonly_connection_fails_cleanly(tmp_path, migrations):
+    """The WAL pragma failure is tolerated; the first real write is not.
+
+    A mode=ro connection makes the best-effort WAL pragma fail inside
+    migrate() — SQLite enforces the readonly flag itself (unlike chmod,
+    which root ignores), so the tolerance path is exercised as root too.
+    """
+    db_file = tmp_path / "db.sqlite"
+    db_file.write_text("", encoding="utf-8")  # an empty file is a database
+
+    conn = sqlite.connect(db_file, readonly=True)
+    try:
+        assert [file.name for file in sqlite.pending_migrations(conn, migrations)] == [
+            "0001_first.sql",
+            "0002_second.sql",
+        ]
+        with pytest.raises(sqlite3.OperationalError):
+            sqlite.migrate(conn, migrations)
+    finally:
+        conn.close()
+
+
 def test_context_exit_commits_on_success(tmp_path, migrations):
     db_file = tmp_path / "db.sqlite"
     with sqlite.Database(db_file, migrations_dir=migrations) as db:

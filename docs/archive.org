@@ -123,7 +123,7 @@ download is always re-verified by hash before it enters the CAS.
 wayback_url = "https://files.example.com"
 
 [wayback]
-host = "archive.esperoj.eu.org"   # mirror rewriting web.archive.org requests
+host = "archive.esperoj.eu.org"   # opt-in mirror rewriting web.archive.org requests
 worker_proxy = ""                 # or wrap wayback URLs in a worker proxy, ".../?url="
 
 [http]

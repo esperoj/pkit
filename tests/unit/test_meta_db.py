@@ -6,7 +6,6 @@ lifecycle (migrations, readonly, zero-write connects).
 """
 
 import json
-import os
 import re
 import sqlite3
 from contextlib import closing
@@ -672,26 +671,9 @@ def test_connect_skips_migration_without_sql_files(tmp_path, migrations):
     assert tables == 0
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
-def test_migrate_on_unwritable_database_fails_cleanly(tmp_path):
-    """The WAL pragma failure is tolerated; the first real write is not."""
-    path = tmp_path / "records.db"
-    path.write_text("", encoding="utf-8")
-    path.chmod(0o444)
-    extra = tmp_path / "extra"
-    extra.mkdir()
-    (extra / "0001_extra.sql").write_text(
-        "CREATE TABLE IF NOT EXISTS extra (id TEXT);\n", encoding="utf-8"
-    )
-
-    with (
-        closing(lib_sqlite.connect(path)) as conn,
-        pytest.raises(sqlite3.OperationalError),
-    ):
-        lib_sqlite.migrate(conn, extra)
-
-
 # --- readonly and zero-write connections ---------------------------------------
+# (The WAL-tolerance test against a read-only connection lives in
+# test_lib_sqlite.py: it exercises pkit.lib.sqlite.migrate directly.)
 
 
 def test_connect_executes_zero_writes_when_current(tmp_path, monkeypatch):

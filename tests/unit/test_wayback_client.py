@@ -31,9 +31,11 @@ def make_client(http) -> WaybackClient:
 def test_init_uses_env_credentials(http_server, monkeypatch):
     monkeypatch.setenv(ENV_ACCESS_KEY, "env-key")
     monkeypatch.setenv(ENV_SECRET_KEY, "env-secret")
-    http_server.route("GET", f"/https://{DEFAULT_HOST}/thing", json={"a": 1})
+    http_server.route("GET", "/https://mirror.example/thing", json={"a": 1})
 
-    with WaybackClient(lock_file="", url_prefix=f"{http_server.url}/") as client:
+    with WaybackClient(
+        lock_file="", host="mirror.example", url_prefix=f"{http_server.url}/"
+    ) as client:
         client._request("GET", "/thing")
 
     assert http_server.requests[-1]["headers"]["Authorization"] == "LOW env-key:env-secret"
@@ -42,10 +44,14 @@ def test_init_uses_env_credentials(http_server, monkeypatch):
 def test_init_explicit_credentials_override_env(http_server, monkeypatch):
     monkeypatch.setenv(ENV_ACCESS_KEY, "old-key")
     monkeypatch.setenv(ENV_SECRET_KEY, "old-secret")
-    http_server.route("GET", f"/https://{DEFAULT_HOST}/thing", json={"a": 1})
+    http_server.route("GET", "/https://mirror.example/thing", json={"a": 1})
 
     with WaybackClient(
-        api_key="new-key", api_secret="new-secret", lock_file="", url_prefix=f"{http_server.url}/"
+        api_key="new-key",
+        api_secret="new-secret",
+        lock_file="",
+        host="mirror.example",
+        url_prefix=f"{http_server.url}/",
     ) as client:
         client._request("GET", "/thing")
 
@@ -76,29 +82,34 @@ def test_endpoint_is_canonical(fake_http):
     client.close()
 
 
-def test_owned_http_defaults_to_mirror_host_map():
+def test_owned_http_defaults_to_canonical_host():
+    """The default is the canonical host: no mirror rewrite, no transport."""
     with WaybackClient(lock_file="") as client:
         assert client.host == DEFAULT_HOST
-        assert client.host_map == {"web.archive.org": DEFAULT_HOST}
-        assert client._http.host_map == {"web.archive.org": DEFAULT_HOST}
+        assert client.host_map == {}
+        assert client._http.host_map == {}
         assert client._http.url_prefix == ""
         assert client._http.worker_proxy == ""
 
 
 def test_owned_http_url_prefix_keeps_mirror_host_map():
     """The mirror host rewrite composes with an explicit url prefix."""
-    with WaybackClient(lock_file="", url_prefix="https://proxy.example.com/") as client:
-        assert client.host_map == {"web.archive.org": DEFAULT_HOST}
+    with WaybackClient(
+        lock_file="", host="mirror.example", url_prefix="https://proxy.example.com/"
+    ) as client:
+        assert client.host_map == {"web.archive.org": "mirror.example"}
         assert client.worker_proxy == ""
-        assert client._http.host_map == {"web.archive.org": DEFAULT_HOST}
+        assert client._http.host_map == {"web.archive.org": "mirror.example"}
         assert client._http.url_prefix == "https://proxy.example.com/"
 
 
 def test_owned_http_worker_proxy_keeps_mirror_host_map():
     """The mirror host rewrite composes with the worker proxy."""
-    with WaybackClient(lock_file="", worker_proxy="https://worker.example/?url=") as client:
-        assert client.host_map == {"web.archive.org": DEFAULT_HOST}
-        assert client._http.host_map == {"web.archive.org": DEFAULT_HOST}
+    with WaybackClient(
+        lock_file="", host="mirror.example", worker_proxy="https://worker.example/?url="
+    ) as client:
+        assert client.host_map == {"web.archive.org": "mirror.example"}
+        assert client._http.host_map == {"web.archive.org": "mirror.example"}
         assert client._http.worker_proxy == "https://worker.example/?url="
         assert client._http.url_prefix == ""
 
@@ -124,13 +135,14 @@ def test_url_prefix_beats_configured_worker_proxy(tmp_path, monkeypatch):
     worker proxy steps aside, the mirror host stays."""
     config_file = tmp_path / "config.toml"
     config_file.write_text(
-        '[wayback]\nworker_proxy = "https://worker.example/?url="\n', encoding="utf-8"
+        '[wayback]\nhost = "toml-mirror.example"\nworker_proxy = "https://worker.example/?url="\n',
+        encoding="utf-8",
     )
     monkeypatch.setenv("PKIT_CONFIG", str(config_file))
 
     with WaybackClient(lock_file="", url_prefix="https://proxy.example.com/") as client:
         assert client.worker_proxy == ""
-        assert client.host_map == {"web.archive.org": DEFAULT_HOST}
+        assert client.host_map == {"web.archive.org": "toml-mirror.example"}
         assert client._http.worker_proxy == ""
         assert client._http.url_prefix == "https://proxy.example.com/"
 
@@ -139,7 +151,7 @@ def test_worker_proxy_from_env(monkeypatch):
     monkeypatch.setenv("PKIT_WAYBACK_WORKER_PROXY", "https://env-worker.example/?url=")
     with WaybackClient(lock_file="") as client:
         assert client.worker_proxy == "https://env-worker.example/?url="
-        assert client.host_map == {"web.archive.org": DEFAULT_HOST}
+        assert client.host_map == {}
         assert client._http.worker_proxy == "https://env-worker.example/?url="
 
 

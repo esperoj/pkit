@@ -209,6 +209,31 @@ def test_migrate_is_silent_when_current(run_cli, db_path):
     assert out == ""
 
 
+def test_validate_unreachable_database_is_usage_error(run_cli, db_path, tmp_path, monkeypatch):
+    """A database path the user must fix exits 2, like dump and load."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("PKIT_META_DB_PATH", str(blocker / "records.db"))
+
+    code, out, err = run_cli(main, ["validate"])
+
+    assert code == EXIT_USAGE
+    assert "Error:" in err
+    assert out == ""
+
+
+def test_migrate_unreachable_database_is_usage_error(run_cli, db_path, tmp_path, monkeypatch):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv("PKIT_META_DB_PATH", str(blocker / "records.db"))
+
+    code, out, err = run_cli(main, ["migrate"])
+
+    assert code == EXIT_USAGE
+    assert "Error:" in err
+    assert out == ""
+
+
 def test_validate_and_dump_use_readonly_connections(run_cli, db_path, monkeypatch):
     """Read-only commands must not write even on connect (parallel sweeps)."""
     with MetaDB(db_path) as meta:

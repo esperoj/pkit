@@ -123,9 +123,9 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="host",
         default=None,
         help=(
-            "Wayback mirror host for web.archive.org URLs "
-            f"(env PKIT_WAYBACK_HOST, [wayback] host; default {DEFAULT_HOST}; "
-            "'web.archive.org' or '' disables the rewrite)."
+            "Wayback mirror host rewriting web.archive.org URLs "
+            f"(env PKIT_WAYBACK_HOST, [wayback] host; default {DEFAULT_HOST} = no rewrite; "
+            "'web.archive.org' or '' also disables it)."
         ),
     )
     parser.add_argument(

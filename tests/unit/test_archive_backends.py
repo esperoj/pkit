@@ -389,10 +389,11 @@ class TestWaybackBackend:
 
 
 class TestWaybackBackendRewriting:
-    def test_owned_http_gets_default_wayback_host_map(self):
+    def test_owned_http_gets_no_default_host_map(self):
+        """The default is the canonical host; mirrors are opt-in config."""
         with WaybackBackend("manga", base_url="https://host") as backend:
-            assert backend._client.host_map == {"web.archive.org": "archive.esperoj.eu.org"}
-            assert backend._http.host_map == {"web.archive.org": "archive.esperoj.eu.org"}
+            assert backend._client.host_map == {}
+            assert backend._http.host_map == {}
 
     def test_owned_http_follows_injected_client_host(self, fake_http):
         client = WaybackClient(http=fake_http, lock_file="", host="mirror.example")

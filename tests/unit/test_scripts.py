@@ -367,6 +367,7 @@ class TestArchivePackDependencies:
         assert result.returncode == 2
         assert "missing required tool: zstd" in result.stderr
 
+    @needs_zstd
     def test_missing_split_fails_cleanly(self, tmp_path):
         result = run_script(
             "archive-pack", str(tree(tmp_path)), path=restricted_path(tmp_path, "tar", "zstd")
@@ -374,6 +375,7 @@ class TestArchivePackDependencies:
         assert result.returncode == 2
         assert "missing required tool: split" in result.stderr
 
+    @needs_zstd
     @pytest.mark.parametrize("flags", [["-r", "age1x"], ["-p"]])
     def test_missing_age_fails_cleanly(self, tmp_path, flags):
         result = run_script(

@@ -129,8 +129,7 @@ Four query methods cover everything:
   match on one model, or on every stored model carrying the ~where~ keys.
   ~find_one(where={"identifiers": "wikidata:Q42"})~ answers "is this item
   already imported, whatever its type".
-- ~exists(x)~ is ~find_one(...) is not None~; unknown types, sorts and
-  fields raise ~ValueError~ listing known values.
+- unknown types, sorts and fields raise ~ValueError~ listing known values.
 
 ~put~ accepts a record or a plain mapping and returns the stored record;
 missing ids and slugs are filled in. Domain records use UUID4 ids and

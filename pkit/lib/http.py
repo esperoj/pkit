@@ -287,10 +287,14 @@ class HttpClient(Closeable):
             location = response.headers.get("Location")
             if response.status_code not in _REDIRECT_STATUSES or not location:
                 if response.status_code >= 400:
+                    # Read and close before raising: the exception (and any
+                    # chain it travels in) must not pin the socket open.
+                    body = response.text
+                    response.close()
                     raise HttpError(
                         f"HTTP {response.status_code}: {url}",
                         status_code=response.status_code,
-                        body=response.text,
+                        body=body,
                     )
                 return response
             # Intermediate bodies are never read; only the final one is.

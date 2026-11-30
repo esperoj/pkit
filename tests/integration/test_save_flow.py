@@ -2,8 +2,9 @@
 
 The CLI talks to a genuine http.server through --url-prefix, so
 authentication headers, form bodies and status mapping all cross the
-wire for real. The default mirror host rewrite composes with the
-prefix: requests land on /<mirror>/... behind it.
+wire for real. The default host is canonical: requests land on
+/https://web.archive.org/... behind the prefix (a configured mirror
+rewrites the host inside it the same way).
 """
 
 import json
@@ -17,9 +18,9 @@ from pkit.lib.http import Response
 from pkit.wayback.cli import main
 from pkit.wayback.client import BASE_URL, DEFAULT_HOST, WaybackClient
 
-# Request path the local server sees behind --url-prefix: the mirror host
-# rewrite is applied first, the prefix then carries the rewritten URL
-# (e.g. /https://archive.esperoj.eu.org/save).
+# Request path the local server sees behind --url-prefix: an opt-in mirror
+# host rewrite is applied first (the default host is canonical), the prefix
+# then carries the rewritten URL (e.g. /https://archive.esperoj.eu.org/save).
 WB = f"/https://{DEFAULT_HOST}"
 
 
@@ -202,8 +203,8 @@ def _json_response(payload: dict) -> FakeResponse:
     return FakeResponse(json=payload)
 
 
-def test_sdk_defaults_to_mirror_host_with_canonical_results(patch_transport, disable_sleep):
-    """Default traffic goes to the mirror host; results stay canonical."""
+def test_sdk_defaults_to_canonical_host(patch_transport, disable_sleep):
+    """Default traffic goes to the canonical host; results stay canonical."""
     seen: list[str] = []
 
     def handler(method: str, url: str, **kwargs: Any) -> Response:
@@ -225,9 +226,9 @@ def test_sdk_defaults_to_mirror_host_with_canonical_results(patch_transport, dis
 
     # The _t cache-buster query is the only varying part; drop it.
     assert [url.partition("?")[0] for url in seen] == [
-        f"https://{DEFAULT_HOST}/save/status/user",
-        f"https://{DEFAULT_HOST}/save",
-        f"https://{DEFAULT_HOST}/save/status/job1",
+        f"{BASE_URL}/save/status/user",
+        f"{BASE_URL}/save",
+        f"{BASE_URL}/save/status/job1",
     ]
     assert result.archive_url == f"{BASE_URL}/web/123id_/http://example.com"
 

@@ -154,4 +154,20 @@
     set is even built (verified by driving 594 redirect-chain configurations through
     =request()= — no cross-host hop ever occurred). The unreachable loop is removed;
     proxy hops stay trusted through the same-host rule, unchanged.
-* TODO Default host wayback should not be archive.esperoj.eu.org
+  - Follow-up (coverage 99.95% as root): Crow containers run as root, and the
+    only cover of the WAL-tolerance lines in =lib/sqlite.py= (=migrate=)'s
+    =except sqlite3.OperationalError: pass=) was a chmod-0444 test that root
+    skips (=root ignores file permissions=) — GitHub's non-root runner runs it,
+    Crow skips it, and fail-under=100 turned the skip into a red build. The
+    test now drives a =mode=ro= connection instead (SQLite enforces readonly
+    itself, euid-proof, so it runs as root too) and lives in
+    =test_lib_sqlite.py= next to the other =migrate= tests.
+* DONE Default host wayback should not be archive.esperoj.eu.org
+  - Decision: =DEFAULT_HOST= is the canonical =web.archive.org= — no rewrite by
+    default. The mirror is per-machine opt-in: =--host= / =PKIT_WAYBACK_HOST= /
+    =[wayback] host= (e.g. =archive.esperoj.eu.org= where one runs); a fresh
+    checkout talks to the real archive, and the personal mirror lives in config,
+    not in the library. A configured =[wayback] host= still wins over
+    =[http.hosts]= for web.archive.org, and the mirror still composes with
+    either transport; tests assert the canonical default and the opt-in
+    composition, and docs/wayback.org documents the new default.

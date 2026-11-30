@@ -299,7 +299,8 @@ class MetaDB(Database):
         return found
 
     def validate(self) -> list[str]:
-        """Orphan links, duplicate ids, duplicate identifiers, duplicate sha256s."""
+        """Orphan links, duplicate ids (across tables), per-table duplicate
+        identifiers, and duplicate sha256s in files."""
         issues: list[str] = []
         models = stored_models()
         for cls in models:

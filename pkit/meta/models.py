@@ -66,10 +66,10 @@ def record_model(cls):
     list/dict defaults -> JSON text columns, link keys -> own table, rest -> scalar.
     array_fields splits the JSON columns into lists (queryable through
     json_each) and dicts (extra, not queryable). unique names the fields
-    get()/exists() probe by default; every name must be queryable, so a bad
-    one fails at class definition time. The type name is resolved by
-    type_name(); see its docstring for why the field default is read instead
-    of cls.type.
+    that identify a record for deduplication (slug, identifiers, hashes);
+    every name must be queryable, so a bad one fails at class definition
+    time. The type name is resolved by type_name(); see its docstring for
+    why the field default is read instead of cls.type.
     """
     cls = dataclass(cls, frozen=True, slots=True, kw_only=True)
     skip = {"id", "type", "slug"} | {link.key for link in cls.links}
