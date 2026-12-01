@@ -1,223 +1,270 @@
 #!/usr/bin/env bash
-# archive-pack — pack a file or directory for `pkit archive add`, keeping as
-# much of the original as tar can carry. Write-once: verified by default.
+# archive-pack — normalize a file or a directory into artifact(s) ready for
+# `pkit archive add`. One pipeline, whatever the input:
 #
-# PATH may be relative or absolute. tar chdirs to its parent and stores only
-# the top folder, so members are "book/...", never absolute and never the
-# parent chain; `.` and `..` resolve to the real folder name. Symlink targets
-# are stored verbatim. The output may not live inside the packed tree.
+#   file    -> [age] -> [split]   (a plain small file passes through as is)
+#   folder  -> zip -> [age] -> [split]
 #
-# Preserves real mtimes (ns), modes, user/group names *and* numeric ids,
-# symlinks, hardlinks, devices/FIFOs, sparse holes, ACLs, xattrs and SELinux
-# contexts wherever the local tar supports them. Nothing is normalised, so
-# packs are NOT byte-reproducible: each run is a new CAS object.
+# Folders become one zip: the default deflate algorithm at the highest
+# level, -y keeps symlinks as links (never their target content), and
+# permission bits and mtimes are stored and restored by unzip. Encryption
+# wraps the finished artifact with age; anything larger than the split size
+# becomes FILE.part-001, .part-002, ... chunks (zero padded: lexical order
+# is numeric order). The artifact path(s) are printed to stdout, one per
+# line, ready to pipe on:
 #
-# zstd -19 on all cores plus a frame content checksum; 256M chunks named
-# FILE.part-001, .part-002, ... (zero padded: lexical order = numeric order).
-# Results that fit one chunk stay a whole file. Optional age encryption.
+#   scripts/archive-pack big-dir/ | xargs -r pkit archive add
+#
+# zip carries no ACLs, xattrs, sparse holes, hardlinks or SELinux contexts;
+# if a tree needs those, pack a tar of it instead. Packs are write-once
+# artifacts, verified by default (see below). Nothing of the input is
+# modified or deleted: not the passthrough file, not the tree.
 #
 # Usage: scripts/archive-pack [OPTIONS] PATH
-#   -o, --output FILE   output name (default: <name>.tar.zst[.age] in .)
+#   -o, --output FILE   artifact name in . (default: <name>.zip, plus .age /
+#                       .part-* suffixes as the pipeline applies them). An
+#                       explicit -o with nothing to create (a plain small
+#                       file) is an error
 #   -r, --recipient PUB age public key (repeatable)
 #   -p, --encrypt-pass  passphrase (age -p, interactive)
-#   -s, --split SIZE    chunk size (default: 256M, max 999 chunks)
+#   -s, --split SIZE    chunk size (default: 1G, max 999 chunks)
 #   -S, --no-split      never chunk
-#   -l, --level N       zstd level 1..19 (default: 19)
-#   -j, --threads N     zstd threads, 0 = all cores (default: 0)
-#   -V, --no-verify     skip the comparison (e.g. knowingly live trees)
-#   -v, --verify        compare archive against PATH (already the default)
+#   -l, --level N       zip deflate level 0..9 (default: 9, highest)
+#   -V, --no-verify     skip the integrity checks (e.g. knowingly live trees)
+#   -v, --verify        check the artifacts (already the default)
 #   -h, --help          this help
 #
-# Verification re-reads the archive and runs `tar --compare`: it catches
-# content, mode, owner, mtime and link drift (not ACL/xattr diffs), and
-# deletes the archive on mismatch. Pack quiet trees, or pass -V.
+# Verification (default on): unzip -t on the zip before it is encrypted or
+# split, and a byte compare of the reassembled chunks after splitting. A
+# failure deletes everything this run created. An encrypted artifact cannot
+# be re-checked without the key — the plain zip was already verified, and
+# the split compare runs on the ciphertext.
 #
-# Restore as root, full fidelity (whole FILE: skip the cat; encrypted: put
-# `age -d -i KEY` before zstd):
-#   cat FILE.part-* | zstd -d |
-#     tar -xpf - --same-owner --acls --xattrs --xattrs-include='*' --selinux
-# As non-root drop --same-owner: tar cannot chown, files become yours, and
-# extraction still succeeds. Unknown user/group names never fail — root tar
-# falls back to the stored numeric ids. -p keeps exact modes despite umask.
-# Limits: ctime is recorded but kernel-owned, atime is disturbed by reading,
-# sockets cannot be archived (tar warns and skips them).
+# Restore (whole FILE: skip the cat; unencrypted: skip the age step):
+#   cat FILE.part-* | age -d -i KEY -o FILE.zip - && unzip -o FILE.zip -d dest
 #
-# Requires: GNU tar, zstd, GNU coreutils; age when encrypting.
+# A folder is zipped from its parent, so members are "book/...", never
+# absolute and never the parent chain; `.` and `..` resolve to the real
+# folder name. The output may not land inside the packed tree.
+#
+# Requires: zip, GNU coreutils; unzip when verifying; age when encrypting;
+# split when chunking.
 set -euo pipefail
 export LC_ALL=C
 shopt -s extglob
 
 die() {
-	echo "archive-pack: $*" >&2
-	exit 2
+        echo "archive-pack: $*" >&2
+        exit 2
 }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1"; }
 usage() { sed -e '1d' -e '/^[^#]/,$d' "$0" | sed 's/^# \{0,1\}//'; }
 
-output="" split_size="256M" level=19 threads=0 passphrase=0 verify=1 path=""
+output="" output_given=0 split_size="1G" level=9 passphrase=0 verify=1 path=""
 recipients=()
 while [ $# -gt 0 ]; do
-	case $1 in
-	-o | --output)
-		[ $# -ge 2 ] || die "$1 needs a value"
-		output=$2
-		shift 2
-		;;
-	-r | --recipient)
-		[ $# -ge 2 ] || die "$1 needs a value"
-		recipients+=("$2")
-		shift 2
-		;;
-	-s | --split)
-		[ $# -ge 2 ] || die "$1 needs a value"
-		split_size=$2
-		shift 2
-		;;
-	-l | --level)
-		[ $# -ge 2 ] || die "$1 needs a value"
-		level=$2
-		shift 2
-		;;
-	-j | --threads)
-		[ $# -ge 2 ] || die "$1 needs a value"
-		threads=$2
-		shift 2
-		;;
-	-S | --no-split)
-		split_size=""
-		shift
-		;;
-	-p | --encrypt-pass)
-		passphrase=1
-		shift
-		;;
-	-v | --verify)
-		verify=1
-		shift
-		;;
-	-V | --no-verify)
-		verify=0
-		shift
-		;;
-	-h | --help)
-		usage
-		exit 0
-		;;
-	--*) die "unknown option: $1" ;;
-	*)
-		[ -z "$path" ] || die "unexpected argument: $1"
-		path=$1
-		shift
-		;;
-	esac
+        case $1 in
+        -o | --output)
+                [ $# -ge 2 ] || die "$1 needs a value"
+                output=$2
+                output_given=1
+                shift 2
+                ;;
+        -r | --recipient)
+                [ $# -ge 2 ] || die "$1 needs a value"
+                recipients+=("$2")
+                shift 2
+                ;;
+        -s | --split)
+                [ $# -ge 2 ] || die "$1 needs a value"
+                split_size=$2
+                shift 2
+                ;;
+        -l | --level)
+                [ $# -ge 2 ] || die "$1 needs a value"
+                level=$2
+                shift 2
+                ;;
+        -S | --no-split)
+                split_size=""
+                shift
+                ;;
+        -p | --encrypt-pass)
+                passphrase=1
+                shift
+                ;;
+        -v | --verify)
+                verify=1
+                shift
+                ;;
+        -V | --no-verify)
+                verify=0
+                shift
+                ;;
+        -h | --help)
+                usage
+                exit 0
+                ;;
+        --*) die "unknown option: $1" ;;
+        *)
+                [ -z "$path" ] || die "unexpected argument: $1"
+                path=$1
+                shift
+                ;;
+        esac
 done
 
 [ -n "$path" ] || {
-	usage >&2
-	exit 2
+        usage >&2
+        exit 2
 }
 path=${path%%+(/)} # dir/ -> dir
 [ -n "$path" ] || die "refusing to pack /"
 [ -e "$path" ] || [ -L "$path" ] || die "no such file or directory: $path"
-[[ $level =~ ^([1-9]|1[0-9])$ ]] || die "invalid level: $level (expected 1..19)"
-[[ $threads =~ ^[0-9]{1,3}$ ]] || die "invalid threads: $threads (expected 0..999)"
+[[ $level =~ ^[0-9]$ ]] || die "invalid level: $level (expected 0..9)"
 [ -z "$split_size" ] || [[ $split_size =~ ^[1-9][0-9]*([KMGTPEkmgtpe]([iI]?[bB])?|[bB])?$ ]] ||
-	die "invalid split size: $split_size (e.g. 256M, 1G; -S to disable)"
+        die "invalid split size: $split_size (e.g. 1G, 256MiB; -S to disable)"
 
 encrypt=0
 if [ "$passphrase" -eq 1 ] || [ "${#recipients[@]}" -gt 0 ]; then encrypt=1; fi
 if [ "$passphrase" -eq 1 ] && [ "${#recipients[@]}" -gt 0 ]; then
-	die "cannot combine --recipient and --encrypt-pass"
+        die "cannot combine --recipient and --encrypt-pass"
 fi
 
-# Store the top folder only: parent goes to -C, basename becomes the member.
+# Only a real directory is zipped; a symlink to one is content, not a tree.
+is_dir=0
+if [ -d "$path" ] && [ ! -L "$path" ]; then is_dir=1; fi
+
+# Store the top folder only: parent goes to the cd, basename becomes the
+# member. `.` and `..` resolve to the real folder name.
 name=${path##*/}
 parent=${path%/*}
 [ "$parent" != "$path" ] || parent=.
 [ -n "$parent" ] || parent=/
-if [ "$name" = . ] || [ "$name" = .. ]; then # pack the real folder name
-	abs=$(cd -- "$path" && pwd -P)
-	name=${abs##*/}
-	parent=${abs%/*}
-	[ -n "$parent" ] || parent=/
+if [ "$name" = . ] || [ "$name" = .. ]; then
+        abs=$(cd -- "$path" && pwd -P)
+        name=${abs##*/}
+        parent=${abs%/*}
+        [ -n "$parent" ] || parent=/
 fi
 [ -n "$name" ] || die "refusing to pack /"
 
+# The artifact name: -o exactly as given (age and parts add their suffixes
+# to it), else <name>.zip for a folder, <name> for a file, plus .age when
+# encrypting. plain is the zip temp that age consumes (only written when
+# zipping); for a plain split nothing but the parts is ever written.
 if [ -z "$output" ]; then
-	output="${name}.tar.zst"
-	[ "$encrypt" -eq 0 ] || output="${output}.age"
+        output=$name
+        [ "$is_dir" -eq 0 ] || output="${output}.zip"
+        [ "$encrypt" -eq 0 ] || output="${output}.age"
 fi
-plain=${output%.age} # plaintext temp when encrypting
-if [ "$encrypt" -eq 1 ] && [ "$plain" = "$output" ]; then plain="${output}.tmp.tar.zst"; fi
+plain=$output
+if [ "$encrypt" -eq 1 ]; then
+        plain=${output%.age}
+        [ "$plain" != "$output" ] || plain="${output}.tmp.zip"
+fi
 
-# Self-inclusion would make tar archive its own growing output.
 out_dir=${output%/*}
 [ "$out_dir" != "$output" ] || out_dir=.
 [ -n "$out_dir" ] || out_dir=/
 [ -d "$out_dir" ] || die "no such output directory: $out_dir"
-src_abs=$(cd -- "$parent" && pwd -P)/$name
-case "$(cd -- "$out_dir" && pwd -P)/" in
-"$src_abs"/*) die "output would land inside the packed tree: $output (use -o elsewhere)" ;;
-esac
+out_dir_abs=$(cd -- "$out_dir" && pwd -P)
+out_abs=$out_dir_abs/${output##*/}
+plain_abs=$out_dir_abs/${plain##*/}
 
-for existing in "$output" "$plain" "$output".part-*; do
-	[ ! -e "$existing" ] || die "refusing to overwrite existing file: $existing"
+if [ "$is_dir" -eq 1 ]; then
+        # A growing zip inside its own tree would archive itself.
+        src_abs=$(cd -- "$parent" && pwd -P)/$name
+        case "$out_abs/" in
+        "$src_abs"/*) die "output would land inside the packed tree: $output (use -o elsewhere)" ;;
+        esac
+fi
+
+# $output (or its zip temp) is written only by zip or age; a plain split of
+# a file writes parts only, so the input's own name is never a clobber.
+if [ "$is_dir" -eq 1 ] || [ "$encrypt" -eq 1 ]; then
+        [ ! -e "$output" ] || die "refusing to overwrite existing file: $output"
+fi
+[ "$is_dir" -eq 0 ] || [ ! -e "$plain" ] || die "refusing to overwrite existing file: $plain"
+for existing in "$output".part-*; do
+        [ ! -e "$existing" ] || die "refusing to overwrite existing file: $existing"
 done
 
-need tar
-need zstd
+need zip
+[ "$verify" -eq 0 ] || [ "$is_dir" -eq 0 ] || need unzip
 [ "$encrypt" -eq 0 ] || need age
-[ -z "$split_size" ] || need split
+[ -z "$split_size" ] || { need split; need stat; }
 
-# Armed only after the clobber checks: everything below is ours to delete.
+# Everything below only deletes what this run created: `made` holds the
+# artifacts (absolute paths), the part pattern only ever matches fresh parts.
+made=()
 cleanup() {
-	rc=$?
-	trap - EXIT
-	if [ "$rc" -ne 0 ]; then
-		rm -f -- "$plain" "$output" "$output".part-* 2>/dev/null || :
-		echo "archive-pack: failed (exit $rc); removed partial output" >&2
-	fi
-	exit "$rc"
+        rc=$?
+        trap - EXIT
+        if [ "$rc" -ne 0 ]; then
+                rm -f -- ${made[@]+"${made[@]}"} "$out_abs".part-* 2>/dev/null || :
+                echo "archive-pack: failed (exit $rc); removed partial output" >&2
+        fi
+        exit "$rc"
 }
 trap cleanup EXIT
 
-# Ask this tar what metadata it can actually read, instead of assuming.
-meta=()
-for flag in --acls --selinux --xattrs; do
-	if tar "$flag" -cf /dev/null -T /dev/null 2>/dev/null; then
-		meta+=("$flag")
-		[ "$flag" != --xattrs ] || meta+=(--xattrs-include='*')
-	fi
-done
+artifact=$path
+artifact_abs=$(cd -- "$(dirname -- "$path")" && pwd -P)/$(basename -- "$path")
 
-# No -h: symlinks stay links, hardlinks are detected, real owners/times kept.
-tar --format=posix --sparse --sort=name ${meta[@]+"${meta[@]}"} -cf - -C "$parent" "$name" |
-	zstd -q "-$level" "-T$threads" --check --stdout >"$plain"
-
-checked=""
-if [ "$verify" -eq 1 ]; then
-	zstd -qdc "$plain" | tar ${meta[@]+"${meta[@]}"} --compare -f - -C "$parent" "$name" ||
-		die "verification failed: archive differs from $path"
-	checked=" (verified)"
+if [ "$is_dir" -eq 1 ]; then
+        made+=("$plain_abs")
+        # -y stores symlinks as links; permission bits and mtimes come along.
+        (cd -- "$parent" && zip -q "-$level" -y -r "$plain_abs" "$name")
+        artifact=$plain
+        artifact_abs=$plain_abs
+        if [ "$verify" -eq 1 ]; then
+                unzip -tqq "$plain_abs" || die "verification failed: $plain is not a sound zip"
+        fi
 fi
 
 if [ "$encrypt" -eq 1 ]; then
-	age_args=(age)
-	for recipient in ${recipients[@]+"${recipients[@]}"}; do age_args+=(-r "$recipient"); done
-	[ "$passphrase" -eq 0 ] || age_args+=(-p)
-	"${age_args[@]}" -o "$output" "$plain"
-	rm -- "$plain"
+        made+=("$out_abs")
+        age_args=(age)
+        for recipient in ${recipients[@]+"${recipients[@]}"}; do age_args+=(-r "$recipient"); done
+        [ "$passphrase" -eq 0 ] || age_args+=(-p)
+        "${age_args[@]}" -o "$out_abs" "$artifact"
+        [ "$is_dir" -eq 0 ] || rm -- "$plain_abs"
+        artifact=$output
+        artifact_abs=$out_abs
 fi
 
-target=$output
+# Split only what overflows one chunk; a result that fits stays whole (or is
+# the input file itself, passed through untouched — an explicit -o would
+# then name an artifact that is never created, so it is refused).
+size=0
 if [ -n "$split_size" ]; then
-	split -b "$split_size" --numeric-suffixes=1 -a 3 -- "$output" "${output}.part-"
-	parts=("$output".part-*)
-	if [ "${#parts[@]}" -eq 1 ]; then
-		mv -f -- "${parts[0]}" "$output" # fits one chunk: keep it whole
-	else
-		rm -- "$output"
-		target="${output}.part-001..$(printf '%03d' "${#parts[@]}") (${#parts[@]} chunks of $split_size)"
-	fi
+        digits=${split_size%%[A-Za-z]*}
+        case $split_size in
+        *[Ee]*) mult=1152921504606846976 ;;
+        *[Pp]*) mult=1125899906842624 ;;
+        *[Tt]*) mult=1099511627776 ;;
+        *[Gg]*) mult=1073741824 ;;
+        *[Mm]*) mult=1048576 ;;
+        *[Kk]*) mult=1024 ;;
+        *) mult=1 ;;
+        esac
+        size=$(stat -c %s -- "$artifact_abs")
 fi
-echo "packed $path -> $target$checked"
+if [ -z "$split_size" ] || [ "$size" -le $((digits * mult)) ]; then
+        if [ "${#made[@]}" -eq 0 ] && [ "$output_given" -eq 1 ]; then
+                die "nothing to create: $path needs no packing (no encryption, fits one chunk)"
+        fi
+        echo "$artifact"
+        exit 0
+fi
+
+split -b "$split_size" --numeric-suffixes=1 -a 3 -- "$artifact_abs" "$out_abs".part-
+parts=("$out_abs".part-*)
+[ "${#parts[@]}" -ge 2 ] || die "split produced a single chunk (internal error)"
+if [ "$verify" -eq 1 ]; then
+        cat -- "${parts[@]}" | cmp -s -- - "$artifact_abs" ||
+                die "verification failed: reassembled chunks differ from $artifact"
+fi
+[ "${#made[@]}" -eq 0 ] || rm -- "$artifact_abs" # the chunks replace what we made
+for part in "$output".part-*; do echo "$part"; done

@@ -19,8 +19,16 @@
 #                  derived from the command — same command, same log)
 #   --jobs N       concurrent jobs (default: 4)
 #   --delay SECS   seconds between job starts, for rate-limited remotes
+#   --shard N[/M]  run only every M-th item, chosen by cksum(item) % M — the
+#                  same item lands in the same shard every run, and the M
+#                  shards of a stream cover it exactly once; a bare N means
+#                  N/31, one daily shard of a monthly cycle
 #   --fresh        discard the existing joblog and start the batch over
 #   -h, --help     this help
+#
+# Shard + log: shards of one command share its default log — each shard
+# only ever submits its own items, so jobs finished by other shards are
+# simply never re-run (see the joblog below).
 #
 # Resume and retry: re-running with the same --log skips items that
 # succeeded and retries the failed ones (parallel's --resume-failed).
@@ -48,11 +56,20 @@ die() {
         exit 2
 }
 
+# True when cksum's crc puts the item in shard N of M (1-based: N-1). The M
+# shards of a stream are disjoint and cover it exactly once; the same item
+# lands in the same shard on every run, whatever the item order.
+in_shard() {
+        sum=$(printf '%s' "$1" | cksum)
+        sum=${sum%%[!0-9]*}
+        [ $((sum % shard_m)) -eq $(((shard_n - 1) % shard_m)) ]
+}
+
 usage() {
         sed -e '1d' -e '/^[^#]/,$d' "$0" | sed 's/^# \{0,1\}//'
 }
 
-log="" jobs=4 delay=0 fresh=0
+log="" jobs=4 delay=0 fresh=0 shard="" shard_given=0
 while [ $# -gt 0 ]; do
         case $1 in
         --log)
@@ -68,6 +85,12 @@ while [ $# -gt 0 ]; do
         --delay)
                 [ $# -ge 2 ] || die "--delay needs seconds"
                 delay=$2
+                shift 2
+                ;;
+        --shard)
+                [ $# -ge 2 ] || die "--shard needs a value"
+                shard=$2
+                shard_given=1
                 shift 2
                 ;;
         --fresh)
@@ -96,6 +119,17 @@ done
 [ $# -ge 1 ] || die "no command given after --"
 command -v parallel >/dev/null 2>&1 || die "missing required tool: GNU parallel"
 
+# --shard N[/M]: N and M are positive, N <= M; a bare N is a day of 31.
+if [ "$shard_given" -eq 1 ]; then
+        case $shard in
+        */*) shard_n=${shard%%/*}; shard_m=${shard##*/} ;;
+        *) shard_n=$shard; shard_m=31 ;;
+        esac
+        case $shard_n in '' | *[!0-9]* | 0) die "invalid shard: $shard" ;; esac
+        case $shard_m in '' | *[!0-9]* | 0) die "invalid shard: $shard" ;; esac
+        [ "$shard_n" -le "$shard_m" ] || die "invalid shard: $shard"
+fi
+
 # No --log given: derive one from the command words — same command, same log,
 # different commands never collide. Runs from other directories each get
 # their own ./logs; an explicit --log stays the way to share one.
@@ -104,17 +138,39 @@ if [ -z "$log" ]; then
         echo "batch-run: no --log given; using $log" >&2
 fi
 
-# Stage stdin once: batch-run owns the item stream from here on.
+# Stage stdin once: batch-run owns the item stream from here on. Every temp
+# file of the run (.lines, .sel) is in the trap, so nothing is left behind.
 input=$(mktemp)
-trap 'rm -f -- "$input"' EXIT
+trap 'rm -f -- "$input" "$input.lines" "$input.sel"' EXIT
 cat >"$input"
 
 # NUL-separated when the stream carries NUL bytes (find -print0), else one
 # item per line. A trailing separator is appended so the record count is
 # exact; parallel tolerates it either way.
-items=0
+nul=0
 if [ -s "$input" ] && ! cmp -s "$input" <(tr -d '\0' <"$input"); then
         [ "$(tail -c1 "$input" | od -An -tu1 | tr -d '[:space:]')" = 0 ] || printf '\0' >>"$input"
+        nul=1
+fi
+
+# --shard: drop every item that is not in the selected shard, before the
+# joblog ever sees it.
+if [ "$shard_given" -eq 1 ]; then
+        : >"$input.sel"
+        if [ "$nul" -eq 1 ]; then
+                while IFS= read -r -d '' item; do
+                        if in_shard "$item"; then printf '%s\0' "$item"; fi
+                done <"$input" >"$input.sel"
+        else
+                while IFS= read -r item || [ -n "$item" ]; do
+                        [ -n "$item" ] || continue
+                        if in_shard "$item"; then printf '%s\n' "$item"; fi
+                done <"$input" >"$input.sel"
+        fi
+        mv -f -- "$input.sel" "$input"
+fi
+
+if [ "$nul" -eq 1 ]; then
         items=$(tr -cd '\0' <"$input" | wc -c)
         read_args=(-0 --arg-file "$input")
 else

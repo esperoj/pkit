@@ -4,10 +4,13 @@ pkit meta dump [REPO]                                # database -> <repo>/<table
 pkit meta load [--refresh] [--lang LANG] [SOURCE]    # JSON repo or source URL -> database
 pkit meta migrate                                    # apply pending schema migrations
 pkit meta validate                                   # orphan link rows, duplicate ids/identifiers
+pkit meta query TYPE [--where KEY=VALUE] ...         # list records, one JSON per line
 """
 
 import argparse
+import json
 from collections.abc import Sequence
+from dataclasses import asdict
 
 from pkit.lib.cli import (
     EXIT_ERROR,
@@ -20,6 +23,7 @@ from pkit.lib.cli import (
 from pkit.lib.http import HttpError
 from pkit.meta import dump, load
 from pkit.meta.db import MetaDB
+from pkit.meta.models import RECORD_TYPES
 from pkit.version import get_version
 
 __all__ = ["DESCRIPTION", "main"]
@@ -28,6 +32,10 @@ DESCRIPTION = "Record database: JSON repo dump/load, URL import, and integrity c
 
 _REPO_HELP = "repo directory (default: [meta] repo_path)"
 _SOURCE_HELP = "JSON repo path or source URL (default: [meta] repo_path)"
+_SORT_HELP = (
+    "id, slug, created_at, updated_at or any scalar field; "
+    "a '-' prefix flips the order (default: -updated_at)"
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -65,6 +73,39 @@ def _build_parser() -> argparse.ArgumentParser:
         "migrate", help="Apply pending schema migrations; prints each applied name."
     )
     migrate_cmd.set_defaults(func=_migrate)
+
+    query_cmd = sub.add_parser(
+        "query",
+        help="List records of one type, filtered; one JSON per line (--json: one array).",
+    )
+    query_cmd.add_argument(
+        "record_type",
+        choices=sorted(RECORD_TYPES),
+        help="Record type: file, person, software, sound, text, video.",
+    )
+    query_cmd.add_argument(
+        "--where",
+        action="append",
+        default=None,
+        metavar="KEY=VALUE",
+        help=(
+            "Filter, repeatable and ANDed, like find()'s where: scalar fields "
+            "compare by equality, array fields (identifiers, genres, ...) by "
+            "membership; commas make a list (genres=dark,fantasy)."
+        ),
+    )
+    query_cmd.add_argument("--sort", default="-updated_at", help=_SORT_HELP)
+    query_cmd.add_argument("--limit", type=int, default=None, help="Stop after this many records.")
+    query_cmd.add_argument(
+        "--offset", type=int, default=0, help="Skip this many records first (default: 0)."
+    )
+    query_cmd.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Print one JSON array instead of one record per line.",
+    )
+    query_cmd.set_defaults(func=_query)
     return parser
 
 
@@ -112,6 +153,46 @@ def _migrate(_: argparse.Namespace) -> int:
         return fail(str(exc), exit_code=EXIT_USAGE)
     for name in applied:
         print(name)
+    return EXIT_OK
+
+
+def _where_filters(pairs: Sequence[str] | None) -> dict[str, object] | None:
+    """--where KEY=VALUE arguments into find()'s where mapping.
+
+    A comma-separated value becomes a list (find's IN / membership); a
+    missing '=' or an empty value is a usage error, not a filter that
+    quietly matches nothing.
+    """
+    if not pairs:
+        return None
+    where: dict[str, object] = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not (sep and key and value):
+            raise ValueError(f"not a KEY=VALUE filter: {pair!r}")
+        where[key] = value.split(",") if "," in value else value
+    return where
+
+
+def _query(args: argparse.Namespace) -> int:
+    try:
+        where = _where_filters(args.where)
+        with MetaDB(readonly=True) as db:
+            records = db.find(
+                args.record_type,
+                where=where,
+                limit=args.limit,
+                offset=args.offset,
+                sort=args.sort,
+            )
+    except (OSError, ValueError) as exc:
+        return fail(str(exc), exit_code=EXIT_USAGE)
+    rows = [asdict(record) for record in records]
+    if args.json_output:
+        print(json.dumps(rows, ensure_ascii=False, indent=2, default=str))
+    else:
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False, default=str))
     return EXIT_OK
 
 

@@ -43,7 +43,7 @@ def test_help_lists_commands(capsys):
 
     assert exc.value.code == EXIT_OK
     out = capsys.readouterr().out
-    for command in ("add", "fix", "copy", "match", "verify", "drop", "get", "forget"):
+    for command in ("add", "fix", "copy", "match", "verify", "query", "drop", "get", "forget"):
         assert command in out
 
 
@@ -388,19 +388,6 @@ def test_get_no_progress_when_stderr_is_a_pipe(run_cli, repo, db_path, added, in
 
     assert code == EXIT_OK
     assert backend.progress is None
-
-
-def test_verify_wayback_maps_transient_to_tempfail(run_cli, monkeypatch):
-    def raise_transient(days, **kwargs):
-        raise archive.TransientError("wire cut")
-
-    monkeypatch.setattr(archive, "verify_wayback", raise_transient)
-
-    code, out, err = run_cli(main, ["verify-wayback"])
-
-    assert code == EXIT_TEMPFAIL
-    assert "wire cut" in err
-    assert out == ""
 
 
 def test_get_maps_archive_error_to_exit_code(run_cli, repo, monkeypatch):

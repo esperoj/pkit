@@ -10,6 +10,7 @@ pkit meta dump [REPO]                                # database -> <repo>/<table
 pkit meta load [--refresh] [--lang LANG] [SOURCE]    # JSON repo or source URL -> database; prints the count
 pkit meta migrate                                   # apply pending migrations; prints each applied name
 pkit meta validate                                   # orphan link rows, duplicate ids/identifiers; silent when clean
+pkit meta query TYPE [--where KEY=VALUE] ...        # list records of one type, filtered; one JSON per line
 #+end_src
 
 ~REPO~ defaults to ~[meta] repo_path~. The database comes from
@@ -18,8 +19,8 @@ pkit meta validate                                   # orphan link rows, duplica
 identifier are skipped unless ~--refresh~ is passed. ~validate~ prints
 each issue to stdout and exits 1 if any were found (0 when clean).
 ~migrate~ prints one newly applied migration name per line and is silent
-when the database is current. ~dump~ and ~validate~ open the database
-read-only.
+when the database is current. ~dump~, ~validate~ and ~query~ open the
+database read-only.
 
 * Languages
 
@@ -87,8 +88,29 @@ git pull && pkit meta load     # on the other machine
 One file per table, one JSON array per file, rows sorted by id, so
 unchanged data produces byte-identical files (clean git diffs). Link
 tables are not synced separately — links live inside their parent rows
-and are rebuilt on load. Browse pending repo changes with
-~scripts/meta-diff-fzf~ (see [[file:../scripts/README.org][scripts/README.org]]).
+and are rebuilt on load.
+
+* Query
+
+~pkit meta query~ is the thin shell over ~db.find~: one type, its filters,
+its vocabulary, on stdout:
+
+#+begin_src sh
+pkit meta query text                                   # every text, newest first, one JSON per line
+pkit meta query person --where name=Jun               # scalar equality
+pkit meta query text --where kind=manga,manhwa        # comma list: IN (OR within one field)
+pkit meta query text --where kind=manga --where genres=fantasy   # repeatable: ANDed across fields
+pkit meta query video --sort -duration --limit 10      # find()'s sort/limit/offset
+pkit meta query file --where sha256=abc... --json      # one JSON array instead
+#+end_src
+
+Plain output is one record per line as JSON (the streaming form of a
+dump); ~--json~ prints one array. Unknown types, sorts and fields are
+usage errors; a missing ~=~ or an empty value in ~--where~ is refused
+rather than quietly matching nothing. Comma-separated values make the
+list ~find~ turns into ~IN~ / membership (repeating the same key keeps
+the last one — put the alternatives in the comma list). The database is
+opened read-only.
 
 * Library
 
@@ -107,6 +129,7 @@ with MetaDB() as db:
     author = db.find_one(where={"identifiers": "wikidata:Q42"})       # any table
     by_name = db.find_one(Person, where={"name": "Jun"})              # one table
     issues = db.validate()                      # orphans, duplicate ids/identifiers/sha256s
+    ids = [r.id for r in db.find(File, sort="-updated_at", limit=10)]  # query's engine
 
 with MetaDB(readonly=True) as db:  # no DDL, no write lock, no migrations
     record = db.get("t1")

@@ -41,20 +41,21 @@ pkit/
 │   ├── sql.py           # SQL builders: quoting, placeholders, filters, sorts, upserts
 │   └── sqlite.py        # connect, migrations, the Database base class
 ├── meta/
-│   ├── cli.py           # dump / load / migrate / validate
+│   ├── cli.py           # dump / load / migrate / validate / query
 │   ├── config.py, db.py, models.py, serialize.py
 │   ├── dump.py, load.py, source.py
 │   ├── wikidata/        # extract.py (entity->values), plans.py, client.py
 │   └── migrations/      # one table per .sql file
 ├── archive/
-│   ├── cli.py           # add/fix/copy/match/verify/verify-wayback/drop/get/forget/cleanup/...
+│   ├── cli.py           # add/fix/copy/match/verify/query/drop/get/forget/cleanup/...
 │   └── cas.py, db.py, errors.py, remote.py, rclone.py, wayback.py
 └── wayback/
     ├── cli.py           # save, cdx query/list/export (thin, argparse)
     └── client.py        # Wayback SDK client
 
+docs/                    # practical guides: meta, archive, wayback, workflow, scripts
 scripts/                 # project workflow helpers, outside the package
-└── meta-diff-fzf, archive-pack, batch-run, batch-verify
+└── archive-pack, batch-run
 #+end_src
 
 Every tool has three entry points (console script ~pkit-<tool>~, BusyBox
@@ -158,6 +159,7 @@ documentation of the contract.
 
 Short and practical, examples over narrative: this guide,
 [[file:docs/meta.org][docs/meta.org]], [[file:docs/archive.org][docs/archive.org]],
-[[file:docs/wayback.org][docs/wayback.org]], [[file:scripts/README.org][scripts/README.org]].
+[[file:docs/wayback.org][docs/wayback.org]], [[file:docs/scripts.org][docs/scripts.org]],
+[[file:docs/workflow.org][docs/workflow.org]].
 
 *When in doubt: smaller, simpler, more boring.*

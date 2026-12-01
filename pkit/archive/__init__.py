@@ -12,9 +12,11 @@ Library only: results are dataclasses, failures raise typed exceptions.
 
 import os
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from pkit.archive.cas import (
     Entry,
@@ -32,7 +34,7 @@ from pkit.archive.cas import (
 from pkit.archive.db import ArchiveDB, hashes_of
 from pkit.archive.errors import ArchiveError, InputError, TransientError
 from pkit.archive.rclone import RcloneBackend, map_rclone_error
-from pkit.archive.remote import WAYBACK, Status, selects
+from pkit.archive.remote import WAYBACK, Status, selects, split_wayback
 from pkit.archive.wayback import STAGE_REMOTE, WaybackBackend
 from pkit.lib import Progress, config, shell
 from pkit.lib.rclone import RcloneError, list_paths
@@ -61,9 +63,9 @@ __all__ = [
     "forget",
     "get",
     "match",
+    "query",
     "remove_location",
     "verify",
-    "verify_wayback",
 ]
 
 
@@ -168,6 +170,26 @@ def _record_ids(value: str | Path) -> tuple[str, ...]:
         found = {named for item in walk_files(path) if (named := link_hash(item)) is not None}
         return tuple(f"sha256:{item}" for item in sorted(found))
     raise InputError(f"cannot resolve a content hash from {value}")
+
+
+def _has_location(record: File, prefix: str, cutoff: str | None) -> bool:
+    """True when the record carries a location starting with prefix — an
+    old enough wayback capture when a cutoff is given (timestamps sort
+    lexicographically; a malformed location is skipped, not fatal)."""
+    for item in record.locations:
+        if not item.startswith(prefix):
+            continue
+        if cutoff is None:
+            return True
+        if not item.startswith(WAYBACK):
+            continue
+        try:
+            timestamp, _ = split_wayback(item)
+        except InputError:
+            continue
+        if timestamp < cutoff:
+            return True
+    return False
 
 
 def add(
@@ -543,33 +565,45 @@ def remove_location(
         return tuple(db.remove_location(record_id, location) for record_id in _record_ids(path))
 
 
-def verify_wayback(
-    days: float = 32,
+def query(
+    path: str | Path | None = None,
     *,
+    location: str | None = None,
+    days: float | None = None,
+    sort: str = "-updated_at",
+    limit: int | None = None,
+    offset: int = 0,
     db_path: str | Path | None = None,
-    config_path: str | Path | None = None,
-) -> tuple[VerifyResult, ...]:
-    """Re-verify wayback captures older than the grace window (32 days).
+) -> tuple[File, ...]:
+    """List file records: a path's ids, or the whole database, filtered.
 
-    The Internet Archive indexes captures with a delay, so a fresh capture
-    is weak evidence; after about a month, re-check. One result per record,
-    one check per stale capture — fresh captures are left for the next run.
-    Reports, never prunes; `verify` semantics, driven from the database
-    instead of a tree.
+    path borrows verify's resolution — a tree (one id per CAS link under
+    it), a file, a CAS path or a "sha256:<hex>" id; None means every file
+    record. location keeps records carrying one that starts with it (e.g.
+    "wayback:", "ia:"); days, with it, keeps only wayback captures older
+    than that many days (the CDX index lags; after about a month, look
+    again) and implies location="wayback:". sort borrows find()'s
+    vocabulary. A read-only connection; reports, never prunes — pipe the
+    ids into verify or batch-run for the doing.
     """
-    url = _wayback_url(config_path)
-    results: list[VerifyResult] = []
-    # Read-only connection, like verify: this runs while other tools work.
+    if days is not None and location is None:
+        location = WAYBACK
+    cutoff = (
+        None
+        if days is None
+        else time.strftime("%Y%m%d%H%M%S", time.gmtime(time.time() - days * 86400))
+    )
+    wanted = set(_record_ids(path)) if path is not None else None
+    found: list[File] = []
     with ArchiveDB(db_path, readonly=True) as db:
-        for record_id, locations in db.wayback_stale(days):
-            hashes = hashes_of(db.load_file(record_id))
-            checks: list[Check] = []
-            for location in locations:
-                with _backend(location, url) as backend:
-                    status = backend.verify(location, hashes)
-                checks.append(Check(location=location, status=status))
-            results.append(VerifyResult(record_id=record_id, checks=tuple(checks)))
-    return tuple(results)
+        for record in cast(list[File], db.find(File, sort=sort)):
+            if wanted is not None and record.id not in wanted:
+                continue
+            if location is not None and not _has_location(record, location, cutoff):
+                continue
+            found.append(record)
+    end = None if limit is None else offset + limit
+    return tuple(found[offset:end])
 
 
 def cleanup(
@@ -581,8 +615,10 @@ def cleanup(
     """Delete staged files older than the safety window (35 days).
 
     Wayback is unreliable for weeks after a capture, so staging is kept as
-    a safety copy until re-verification (see verify_wayback) has had time
-    to run. rclone does the age filtering; nothing younger is touched.
+    a safety copy until the stale captures have been re-verified (query
+    with --location wayback: --days, then verify — see docs/archive.org)
+    and the window has passed. rclone does the age filtering; nothing
+    younger is touched.
     """
     try:
         paths = list_paths(remote, min_age=age)

@@ -117,6 +117,9 @@
     the scripts for real, so the apt line installs =make git parallel zstd age= (all trixie
     main); the mirror =cr.codefloe.com/docker.io/library/python:${PYTHON}-slim= carries the
     matrix.
+  - Follow-up (archive-pack zips now): the apt line installs
+    =make git parallel zip unzip age= — =zstd= is gone with the tar+zst packer,
+    and the suite exercises zip and unzip for real.
 * DONE Add worker proxy into http lib and use https://sjc-proxy.esperoj.workers.dev/?url=encode url
   - the idea is to use this proxy for wayback which add it to http instance
   - What i mean is http lib now aside from adding prefix and replace host it also has option to use worker proxy too.
@@ -171,8 +174,13 @@
     =[http.hosts]= for web.archive.org, and the mirror still composes with
     either transport; tests assert the canonical default and the opt-in
     composition, and docs/wayback.org documents the new default.
-* TODO Remove meta-diff-fzf related stuffs scripts and tests
-* TODO Archive pack script need to change
+* DONE Remove meta-diff-fzf related stuffs scripts and tests
+  - =scripts/meta-diff-fzf= and its tests are gone (=TestMetaDiffFzf= in
+    =tests/unit/test_scripts.py=); the repo changed too rarely to keep a
+    personal review UI — the JSON repo diffs cleanly by design (rows
+    sorted by id), and =git diff records.json= is the boring replacement.
+    Docs and CI tool lists no longer mention =fzf=.
+* DONE Archive pack script need to change
 example psedo code
 def pack:
   if is_file:
@@ -188,11 +196,45 @@ things need to change: change name? what name fit something that sometime return
 next is use zip with default algo and highesr compression level,
 encryption still use age,
 update docs and tests too.
-* TODO remove pkit archive verify_wayback
-* TODO add query cli to pkit meta borrow idea from git annex or other or its own api
+  - Name: stays =archive-pack= — it packs whatever arrives into artifact(s)
+    ready for =pkit archive add=; the variety of outcomes does not change the
+    verb, and renaming costs docs and muscle memory. Rejected: =stage= (collides
+    with the wayback stage remote), =prepare= (vague), =parcel=/=crate= (cute).
+  - The pipeline is exactly the pseudo code: folder → =zip= (default deflate,
+    highest level =-9=, =-y= keeps symlinks as links; permission bits and
+    mtimes — whole seconds, the zip format's precision — restored by
+    =unzip=), then =age= when asked, then split when larger than =-s SIZE=
+    (default 1G, =FILE.part-001=...). A plain small file passes through
+    untouched and is printed as is — the contract is uniform: the artifact
+    path(s) are printed to stdout, one per line
+    (=scripts/archive-pack big-dir/ | xargs -r pkit archive add=). An explicit
+    ~-o~ with nothing to create is an error instead of a silent copy.
+  - Verified by default: =unzip -t= on the zip before it is encrypted or
+    split, a byte compare of reassembled chunks after; failures delete only
+    what the run created (a passthrough file, never). Encryption still uses
+    =age= (=-r= / =-p=); ~-j~ is gone (zip is single-threaded), ~-l 0..9~
+    stays (default 9). Fidelity note: zip carries no ACLs/xattrs/sparse/
+    hardlinks/SELinux — pack a tar of the tree if it needs those. Docs and
+    tests rewritten (docs/scripts.org, =test_scripts.py=); CI installs
+    =zip unzip= instead of =zstd=.
+* DONE remove pkit archive verify_wayback
+  - Removed whole: the SDK function, the CLI subcommand and
+    =ArchiveDB.wayback_stale=. It was a hardcoded workflow in a toolbox that
+    now composes: =pkit archive query --location wayback: --days 32 |
+    batch-run -- 'pkit archive verify {} wayback:'= is the same sweep, tunable
+    per month (see the query and batch-run items). =cleanup= keeps its place
+    in the rhythm; its docstring now points at the combo.
+* DONE add query cli to pkit meta borrow idea from git annex or other or its own api
 It might be simplest and good to be similar to the lib api like other make cli light wraper
 so name and term and api might need to be simmilar to pkit.meta.db ?
-* TODO pkit verify and batch verify need to change
+  - =pkit meta query TYPE [--where KEY=VALUE] [--sort] [--limit] [--offset]
+    [--json]= — exactly =db.find='s vocabulary, like every other CLI here is a
+    thin shell over its SDK. TYPE is one of the record type names; ~--where~
+    is repeatable and ANDed, a comma-separated value becomes the list find
+    turns into =IN= / membership. Plain output is one record per line as
+    JSON (the streaming form of a dump), ~--json~ one array. Read-only
+    connection; unknown types, sorts and fields are usage errors.
+* DONE pkit verify and batch verify need to change
 the idea is sometimes i want to verify all local file
 sometimes files exist on some remotes
 sometimes sharded files
@@ -203,9 +245,30 @@ better to be light wrapee over pkit.archive.db
 if this is the case we will make pkit verify dumb accept path and verify things in path that either symlink(or death symlink is fine) or file with hash name. recusive folder or even just id of file
 if verify do one job well, the rest is jusr combine with other tool like batch run and query
 so remove batch verify since i want to use modular approach instead.
-* TODO Add shared to batch run
+  - =verify= already did its one job well (a path resolves a tree, a link —
+    dead links included — a CAS file name or a bare id) and stays as it is.
+    The selection moves to =pkit archive query=: =--location PREFIX=, ~--days
+    N~ (wayback capture age), the =-sort/-limit/-offset= of =find()=, or a
+    tree's ids — one id per content, deduped, so =query TREE | batch-run
+    -- 'pkit archive verify {}'= replaces =batch-verify='s collection pass.
+    =scripts/batch-verify= is deleted (tests too); no workflow is lost —
+    they are now composed on the spot instead of hardcoded.
+* DONE Add shared to batch run
 The idea to make batch run combine with query and verify or other later
 for example query all files need to query files pipe ids to batch run with total shard choose shard num by int(hash(input)) mod total shard?
 the new desgin allow me to write custom verify workflow later by combine those three cli since i dont know for sure how many and what workflow to have in future
 so remove batch-verify too
-* TODO move readme.org in scripts into a docs in docs folder for consistency
+  - =batch-run --shard N[/M]= runs only every M-th item, chosen by
+    =cksum(item) % M= (1-based: shard N holds the items with =cksum % M ==
+    N-1=) — hash, not position: the same item lands in the same shard on
+    every run, whatever the order, and the M shards of a stream cover it
+    exactly once. A bare N means =N/31=, one daily shard of a monthly cycle.
+    Shards of one command share its default log; each shard only ever
+    submits its own items, so resume and retry behave unchanged. With query
+    and verify this is the whole workflow system — see docs/archive.org
+    (“Query and sweep”) and docs/scripts.org.
+* DONE move readme.org in scripts into a docs in docs folder for consistency
+  - =scripts/README.org= is now =docs/scripts.org= (rewritten for the
+    current scripts: batch-run with ~--shard~, the query/verify/batch-run
+    combos, the new archive-pack contract). README.org, docs/archive.org,
+    docs/meta.org and =test_scripts.py= link to the new home.

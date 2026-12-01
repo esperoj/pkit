@@ -5,7 +5,8 @@
     pkit archive copy PATH REMOTE         # transfer missing, register
     pkit archive match REMOTE             # register known content, no transfer
     pkit archive verify PATH [REMOTE...]  # report local + remote integrity
-    pkit archive verify-wayback          # re-verify stale wayback captures
+    pkit archive query [PATH] [--location PREFIX] [--days N]
+                                          # list ids: a path's, or the database's
     pkit archive drop PATH                # delete local copy once a remote is proven
     pkit archive get PATH [REMOTE]        # restore a verified copy
     pkit archive forget PATH              # delete records for dangling links
@@ -123,18 +124,38 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     verify.set_defaults(func=_verify)
 
-    wayback_verify = sub.add_parser(
-        "verify-wayback",
+    query = sub.add_parser(
+        "query",
         parents=[_json_parent()],
-        help="Re-verify wayback captures older than the grace window (default 32 days).",
+        help="List file record ids: a path's, or the whole database, filtered.",
     )
-    wayback_verify.add_argument(
+    query.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Tree, file, CAS path or 'sha256:<hex>' id (default: every file record).",
+    )
+    query.add_argument(
+        "--location",
+        default=None,
+        help="Only records carrying a location starting with this (e.g. 'wayback:', 'ia:').",
+    )
+    query.add_argument(
         "--days",
-        type=int,
-        default=32,
-        help="Re-verify captures whose timestamp is older than this many days (default: 32).",
+        type=float,
+        default=None,
+        help="Keep only wayback captures older than this many days (implies --location wayback:).",
     )
-    wayback_verify.set_defaults(func=_verify_wayback)
+    query.add_argument(
+        "--sort",
+        default="-updated_at",
+        help="id, slug, name, size, sha256, created_at, updated_at; a '-' flips the order (default: -updated_at).",
+    )
+    query.add_argument("--limit", type=int, default=None, help="Stop after this many records.")
+    query.add_argument(
+        "--offset", type=int, default=0, help="Skip this many records first (default: 0)."
+    )
+    query.set_defaults(func=_query)
 
     drop = sub.add_parser(
         "drop",
@@ -266,21 +287,24 @@ def _verify(args: argparse.Namespace) -> int:
     return _verify_exit(results)
 
 
-def _verify_wayback(args: argparse.Namespace) -> int:
-    try:
-        results = archive.verify_wayback(args.days)
-    except (ArchiveError, OSError, ValueError) as exc:
-        return fail(str(exc), exit_code=_exit_code(exc))
-    emit(results, _plain_verify(results), json_output=args.json_output)
-    # No stale captures is the healthy month (unlike a tree verify, where an
-    # empty report is the alert a sweep looks for); any failed check is not.
-    return EXIT_OK if all(result.ok for result in results) else EXIT_ERROR
-
-
 def _verify_exit(results: tuple[archive.VerifyResult, ...]) -> int:
     """A report is success only when every check passed; an empty report (a
     filter that matches nothing) is the alert a sweep looks for."""
     return EXIT_OK if results and all(result.ok for result in results) else EXIT_ERROR
+
+
+def _query(args: argparse.Namespace) -> int:
+    return _run(
+        archive.query,
+        json_output=args.json_output,
+        plain=lambda records: "\n".join(record.id for record in records) or None,
+        path=args.path,
+        location=args.location,
+        days=args.days,
+        sort=args.sort,
+        limit=args.limit,
+        offset=args.offset,
+    )
 
 
 def _drop(args: argparse.Namespace) -> int:

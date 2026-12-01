@@ -24,7 +24,13 @@ def test_help_lists_commands(capsys):
 
     assert exc.value.code == EXIT_OK
     out = capsys.readouterr().out
-    assert "dump" in out and "load" in out and "migrate" in out and "validate" in out
+    assert (
+        "dump" in out
+        and "load" in out
+        and "migrate" in out
+        and "validate" in out
+        and "query" in out
+    )
 
 
 def test_version(capsys):
@@ -265,3 +271,119 @@ def test_validate_and_dump_use_readonly_connections(run_cli, db_path, monkeypatc
         )
     ]
     assert writes == []
+
+
+def test_query_prints_one_json_per_line(run_cli, db_path):
+    with MetaDB(db_path) as meta:
+        meta.put(Text(id="t1", title="Pandora Hearts", kind="manga"))
+        meta.put(Text(id="t2", title="Vanitas", kind="manga"))
+        meta.put(Person(id="p1", name="Jun"))
+
+    code, out, err = run_cli(main, ["query", "text"])
+
+    assert code == EXIT_OK, err
+    lines = out.splitlines()
+    assert len(lines) == 2
+    assert [json.loads(line)["id"] for line in lines] == ["t2", "t1"]  # newest first
+    assert json.loads(lines[0])["title"] == "Vanitas"
+
+
+def test_query_where_filters_and_commas_make_lists(run_cli, db_path):
+    with MetaDB(db_path) as meta:
+        meta.put(Text(id="t1", title="Pandora Hearts", genres=["dark fantasy", "fantasy"]))
+        meta.put(Text(id="t2", title="Vanitas", genres=["fantasy"]))
+        meta.put(Text(id="t3", title="No genre"))
+
+    code, out, err = run_cli(main, ["query", "text", "--where", "genres=fantasy"])
+    assert code == EXIT_OK, err
+    assert [json.loads(line)["id"] for line in out.splitlines()] == ["t2", "t1"]
+
+    code, out, err = run_cli(main, ["query", "text", "--where", "kind=manga"])
+    assert code == EXIT_OK, err
+    assert out == ""
+
+    code, out, err = run_cli(main, ["query", "text", "--where", "title=Pandora Hearts"])
+    assert code == EXIT_OK, err
+    assert [json.loads(line)["id"] for line in out.splitlines()] == ["t1"]
+
+
+def test_query_sort_limit_offset(run_cli, db_path):
+    with MetaDB(db_path) as meta:
+        meta.put(Text(id="t1", title="Alpha"))
+        meta.put(Text(id="t2", title="Beta"))
+        meta.put(Text(id="t3", title="Gamma"))
+
+    code, out, err = run_cli(main, ["query", "text", "--sort", "title"])
+    assert code == EXIT_OK, err
+    assert [json.loads(line)["id"] for line in out.splitlines()] == ["t1", "t2", "t3"]
+
+    code, out, err = run_cli(main, ["query", "text", "--sort", "title", "--limit", "1"])
+    assert [json.loads(line)["id"] for line in out.splitlines()] == ["t1"]
+
+    code, out, err = run_cli(main, ["query", "text", "--sort", "title", "--offset", "1"])
+    assert [json.loads(line)["id"] for line in out.splitlines()] == ["t2", "t3"]
+
+
+def test_query_json_prints_one_array(run_cli, db_path):
+    with MetaDB(db_path) as meta:
+        meta.put(Text(id="t1", title="Pandora Hearts"))
+
+    code, out, err = run_cli(main, ["query", "text", "--json"])
+
+    assert code == EXIT_OK, err
+    records = json.loads(out)
+    assert isinstance(records, list)
+    assert records[0]["id"] == "t1"
+    assert records[0]["title"] == "Pandora Hearts"
+
+
+def test_query_unknown_type_is_usage_error(run_cli, db_path):
+    code, out, err = run_cli(main, ["query", "bogus"])
+
+    assert code == EXIT_USAGE
+    assert "invalid choice" in err
+    assert out == ""
+
+
+def test_query_unknown_field_is_usage_error(run_cli, db_path):
+    with MetaDB(db_path) as meta:
+        meta.put(Text(id="t1", title="x"))
+
+    code, out, err = run_cli(main, ["query", "text", "--where", "bogus=x"])
+
+    assert code == EXIT_USAGE
+    assert "not a queryable field" in err
+    assert out == ""
+
+
+def test_query_bad_sort_is_usage_error(run_cli, db_path):
+    with MetaDB(db_path) as meta:
+        meta.put(Text(id="t1", title="x"))
+
+    code, out, err = run_cli(main, ["query", "text", "--sort", "bogus"])
+
+    assert code == EXIT_USAGE
+    assert "unknown sort" in err
+    assert out == ""
+
+
+@pytest.mark.parametrize("pair", ["nokey", "=x", "kind=", "kind"])
+def test_query_bad_where_syntax_is_usage_error(run_cli, db_path, pair):
+    with MetaDB(db_path) as meta:
+        meta.put(Text(id="t1", title="x"))
+
+    code, out, err = run_cli(main, ["query", "text", "--where", pair])
+
+    assert code == EXIT_USAGE, pair
+    assert "not a KEY=VALUE filter" in err
+    assert out == ""
+
+
+def test_query_empty_result_is_silent(run_cli, db_path):
+    with MetaDB(db_path):
+        pass
+
+    code, out, err = run_cli(main, ["query", "text"])
+
+    assert code == EXIT_OK, err
+    assert out == ""
