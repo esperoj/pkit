@@ -1,12 +1,6 @@
 #+title: pkit workflow scripts
 
-Project-level helpers, kept out of the ~pkit~ Python package on purpose:
-they glue ~git~, ~parallel~ and ~pkit~ commands together in the shell and
-are not part of any SDK contract. Make them executable once after cloning:
-
-#+begin_src sh
-chmod +x scripts/*
-#+end_src
+Project-level helpers and workflow scripts that is personalized to my needs.
 
 * Scripts
 

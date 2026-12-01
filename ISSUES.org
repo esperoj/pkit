@@ -171,3 +171,41 @@
     =[http.hosts]= for web.archive.org, and the mirror still composes with
     either transport; tests assert the canonical default and the opt-in
     composition, and docs/wayback.org documents the new default.
+* TODO Remove meta-diff-fzf related stuffs scripts and tests
+* TODO Archive pack script need to change
+example psedo code
+def pack:
+  if is_file:
+    if need_to_encrypt:
+      return pack(encrypted_file)
+    elif size > 1GB:
+      return split(block=1GB)
+    else: return file
+  if is_folder:
+    zip #preserve symlink and executable perms
+    return pack(zipped_folder)
+things need to change: change name? what name fit something that sometime return full files, sometime split, sometimes encrypt, sometimes accept foldwr and do stuffs?
+next is use zip with default algo and highesr compression level,
+encryption still use age,
+update docs and tests too.
+* TODO remove pkit archive verify_wayback
+* TODO add query cli to pkit meta borrow idea from git annex or other or its own api
+It might be simplest and good to be similar to the lib api like other make cli light wraper
+so name and term and api might need to be simmilar to pkit.meta.db ?
+* TODO pkit verify and batch verify need to change
+the idea is sometimes i want to verify all local file
+sometimes files exist on some remotes
+sometimes sharded files
+sometimes new files, sometimes old files.
+rather than make query deal with this, we can combine things
+like create a query feature for pkit archive borrow idea from meta api or git annex.
+better to be light wrapee over pkit.archive.db
+if this is the case we will make pkit verify dumb accept path and verify things in path that either symlink(or death symlink is fine) or file with hash name. recusive folder or even just id of file
+if verify do one job well, the rest is jusr combine with other tool like batch run and query
+so remove batch verify since i want to use modular approach instead.
+* TODO Add shared to batch run
+The idea to make batch run combine with query and verify or other later
+for example query all files need to query files pipe ids to batch run with total shard choose shard num by int(hash(input)) mod total shard?
+the new desgin allow me to write custom verify workflow later by combine those three cli since i dont know for sure how many and what workflow to have in future
+so remove batch-verify too
+* TODO move readme.org in scripts into a docs in docs folder for consistency
