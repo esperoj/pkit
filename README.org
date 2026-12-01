@@ -41,13 +41,13 @@ pkit/
 │   ├── sql.py           # SQL builders: quoting, placeholders, filters, sorts, upserts
 │   └── sqlite.py        # connect, migrations, the Database base class
 ├── meta/
-│   ├── cli.py           # dump / load / migrate / validate / query
+│   ├── cli.py           # dump / load / migrate / validate / find
 │   ├── config.py, db.py, models.py, serialize.py
 │   ├── dump.py, load.py, source.py
 │   ├── wikidata/        # extract.py (entity->values), plans.py, client.py
 │   └── migrations/      # one table per .sql file
 ├── archive/
-│   ├── cli.py           # add/fix/copy/match/verify/query/drop/get/forget/cleanup/...
+│   ├── cli.py           # add/fix/copy/match/verify/find/drop/get/forget/cleanup/...
 │   └── cas.py, db.py, errors.py, remote.py, rclone.py, wayback.py
 └── wayback/
     ├── cli.py           # save, cdx query/list/export (thin, argparse)

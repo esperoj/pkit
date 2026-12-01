@@ -22,6 +22,10 @@ def save_cmd(*args: str) -> list[str]:
     return ["--lock-file", "", "save", *args]
 
 
+def cdx_cmd(*args: str) -> list[str]:
+    return ["--lock-file", "", "cdx", *args]
+
+
 def success_result(url: str, opts=None) -> SaveResult:
     return SaveResult(
         url=url,
@@ -194,8 +198,16 @@ def test_cli_closes_client(run_cli, patch_save_url, monkeypatch):
     assert closed == [True]
 
 
-def test_cli_host_flag_reaches_client(run_cli, patch_save_url, monkeypatch):
-    """--host flows into WaybackClient(host=...); the mirror is off only when asked."""
+@pytest.mark.parametrize(
+    ("flag", "key", "value"),
+    [
+        ("--host", "host", "mirror.example"),
+        ("--url-prefix", "url_prefix", "https://proxy.example/"),
+        ("--worker-proxy", "worker_proxy", "https://worker.example/?url="),
+    ],
+)
+def test_cli_tool_flags_reach_the_client(run_cli, patch_save_url, monkeypatch, flag, key, value):
+    """A tool option before the command flows into the matching client arg."""
     captured: dict[str, object] = {}
 
     class SpyClient(WaybackClient):
@@ -205,48 +217,10 @@ def test_cli_host_flag_reaches_client(run_cli, patch_save_url, monkeypatch):
 
     monkeypatch.setattr("pkit.wayback.cli.WaybackClient", SpyClient)
     patch_save_url(success_result)
-    code, _out, err = run_cli(main, ["--host", "mirror.example", *save_cmd("http://example.com")])
+    code, _out, err = run_cli(main, [flag, value, *save_cmd("http://example.com")])
 
     assert code == 0, err
-    assert captured["host"] == "mirror.example"
-
-
-def test_cli_url_prefix_flag_reaches_client(run_cli, patch_save_url, monkeypatch):
-    """--url-prefix flows into WaybackClient(url_prefix=...)."""
-    captured: dict[str, object] = {}
-
-    class SpyClient(WaybackClient):
-        def __init__(self, **kwargs) -> None:
-            captured.update(kwargs)
-            super().__init__(**kwargs)
-
-    monkeypatch.setattr("pkit.wayback.cli.WaybackClient", SpyClient)
-    patch_save_url(success_result)
-    code, _out, err = run_cli(
-        main, ["--url-prefix", "https://proxy.example/", *save_cmd("http://example.com")]
-    )
-
-    assert code == 0, err
-    assert captured["url_prefix"] == "https://proxy.example/"
-
-
-def test_cli_worker_proxy_flag_reaches_client(run_cli, patch_save_url, monkeypatch):
-    """--worker-proxy flows into WaybackClient(worker_proxy=...)."""
-    captured: dict[str, object] = {}
-
-    class SpyClient(WaybackClient):
-        def __init__(self, **kwargs) -> None:
-            captured.update(kwargs)
-            super().__init__(**kwargs)
-
-    monkeypatch.setattr("pkit.wayback.cli.WaybackClient", SpyClient)
-    patch_save_url(success_result)
-    code, _out, err = run_cli(
-        main, ["--worker-proxy", "https://worker.example/?url=", *save_cmd("http://example.com")]
-    )
-
-    assert code == 0, err
-    assert captured["worker_proxy"] == "https://worker.example/?url="
+    assert captured[key] == value
 
 
 def test_cli_help_lists_host(capsys):
@@ -294,7 +268,7 @@ CAPTURES = [capture("20200101000000"), capture("20200202000000")]
 def test_cdx_query_plain(run_cli, monkeypatch):
     calls = patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, ["--lock-file", "", "cdx", "query", "https://u"])
+    code, out, err = run_cli(main, cdx_cmd("query", "https://u"))
 
     assert code == 0, err
     assert out.splitlines() == [
@@ -308,18 +282,7 @@ def test_cdx_query_passes_match_type_and_limit(run_cli, monkeypatch):
     calls = patch_cdx(monkeypatch, CAPTURES)
 
     code, _out, err = run_cli(
-        main,
-        [
-            "--lock-file",
-            "",
-            "cdx",
-            "query",
-            "--match-type",
-            "prefix",
-            "--limit",
-            "5",
-            "https://u/dir/",
-        ],
+        main, cdx_cmd("query", "--match-type", "prefix", "--limit", "5", "https://u/dir/")
     )
 
     assert code == 0, err
@@ -330,7 +293,7 @@ def test_cdx_query_passes_match_type_and_limit(run_cli, monkeypatch):
 def test_cdx_query_json(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, ["--lock-file", "", "cdx", "query", "--json", "https://u"])
+    code, out, err = run_cli(main, cdx_cmd("query", "--json", "https://u"))
 
     assert code == 0, err
     payload = json.loads(out)
@@ -341,7 +304,7 @@ def test_cdx_query_json(run_cli, monkeypatch):
 def test_cdx_query_no_url_is_usage(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, ["--lock-file", "", "cdx", "query"], input="")
+    code, out, err = run_cli(main, cdx_cmd("query"), input="")
 
     assert code == EXIT_USAGE
     assert "No target URL provided." in err
@@ -351,9 +314,7 @@ def test_cdx_query_no_url_is_usage(run_cli, monkeypatch):
 def test_cdx_query_reads_stdin(run_cli, monkeypatch):
     calls = patch_cdx(monkeypatch, CAPTURES)
 
-    code, _out, err = run_cli(
-        main, ["--lock-file", "", "cdx", "query"], input="https://stdin\nhttps://ignored\n"
-    )
+    code, _out, err = run_cli(main, cdx_cmd("query"), input="https://stdin\nhttps://ignored\n")
 
     assert code == 0, err
     assert calls[0]["url"] == "https://stdin"
@@ -362,7 +323,7 @@ def test_cdx_query_reads_stdin(run_cli, monkeypatch):
 def test_cdx_list_dedupes_same_payload(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, ["--lock-file", "", "cdx", "list", "https://u"])
+    code, out, err = run_cli(main, cdx_cmd("list", "https://u"))
 
     assert code == 0, err
     assert out.splitlines() == ["20200101000000\t200\tD1\thttps://u"]
@@ -371,7 +332,7 @@ def test_cdx_list_dedupes_same_payload(run_cli, monkeypatch):
 def test_cdx_export_csv(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, ["--lock-file", "", "cdx", "export", "https://u"])
+    code, out, err = run_cli(main, cdx_cmd("export", "https://u"))
 
     assert code == 0, err
     lines = out.strip().splitlines()
@@ -382,7 +343,7 @@ def test_cdx_export_csv(run_cli, monkeypatch):
 def test_cdx_empty_report_is_silent_success(run_cli, monkeypatch):
     patch_cdx(monkeypatch, [])
 
-    code, out, err = run_cli(main, ["--lock-file", "", "cdx", "query", "https://u"])
+    code, out, err = run_cli(main, cdx_cmd("query", "https://u"))
 
     assert code == 0, err
     assert out == ""
@@ -398,7 +359,7 @@ def test_cdx_empty_report_is_silent_success(run_cli, monkeypatch):
 def test_cdx_error_exit_codes(run_cli, monkeypatch, exc, expected):
     patch_cdx(monkeypatch, [], error=exc)
 
-    code, out, err = run_cli(main, ["--lock-file", "", "cdx", "query", "https://u"])
+    code, out, err = run_cli(main, cdx_cmd("query", "https://u"))
 
     assert code == expected
     assert out == ""
@@ -408,7 +369,7 @@ def test_cdx_error_exit_codes(run_cli, monkeypatch, exc, expected):
 def test_cdx_export_no_url_is_usage(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, ["--lock-file", "", "cdx", "export"], input="")
+    code, out, err = run_cli(main, cdx_cmd("export"), input="")
 
     assert code == EXIT_USAGE
     assert "No target URL provided." in err
@@ -418,7 +379,7 @@ def test_cdx_export_no_url_is_usage(run_cli, monkeypatch):
 def test_cdx_export_error_exit_code(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES, error=WaybackError("HTTP 500: exploded"))
 
-    code, out, err = run_cli(main, ["--lock-file", "", "cdx", "export", "https://u"])
+    code, out, err = run_cli(main, cdx_cmd("export", "https://u"))
 
     assert code == EXIT_ERROR
     assert out == ""

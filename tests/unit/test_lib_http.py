@@ -17,6 +17,23 @@ def write_config(tmp_path: Path, body: str, monkeypatch) -> None:
     monkeypatch.setenv("PKIT_CONFIG", str(config_file))
 
 
+@pytest.fixture
+def fake_aria2c(monkeypatch) -> list[dict]:
+    """The aria2c engine enabled, its download faked in its place.
+
+    Returns the recorded calls: each download's url plus its kwargs."""
+    calls: list[dict] = []
+
+    def fake_download(url, dest, **kwargs):
+        calls.append({"url": url, **kwargs})
+        Path(dest).write_bytes(b"x")
+        return Path(dest)
+
+    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
+    monkeypatch.setattr(aria2c, "download", fake_download)
+    return calls
+
+
 def sent_headers(server) -> dict[str, str]:
     """The last request's headers, lower-cased: HTTP headers are case-insensitive."""
     return {key.lower(): value for key, value in server.requests[-1]["headers"].items()}
@@ -399,21 +416,14 @@ def test_request_redirect_keeps_authorization_on_worker_host(http_server):
     assert http_server.requests[-1]["headers"]["Authorization"] == "LOW key:secret"
 
 
-def test_download_aria2c_resolves_the_url_through_the_worker_proxy(monkeypatch, tmp_path):
-    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
-    calls: list[str] = []
-
-    def fake_download(url, dest, **kwargs):
-        calls.append(url)
-        Path(dest).write_bytes(b"x")
-        return Path(dest)
-
-    monkeypatch.setattr(aria2c, "download", fake_download)
+def test_download_aria2c_resolves_the_url_through_the_worker_proxy(fake_aria2c, tmp_path):
     http = HttpClient(worker_proxy="https://worker.example/?url=")
 
     http.download("https://example.com/thing", tmp_path / "f")
 
-    assert calls == ["https://worker.example/?url=https%3A%2F%2Fexample.com%2Fthing"]
+    assert [call["url"] for call in fake_aria2c] == [
+        "https://worker.example/?url=https%3A%2F%2Fexample.com%2Fthing"
+    ]
 
 
 # --- URL rewriting: [http] config -------------------------------------------
@@ -750,23 +760,13 @@ def test_download_cleans_up_on_unexpected_errors(patch_transport, tmp_path):
 # --- downloader: engine choice, aria2c path, progress -------------------------
 
 
-def test_download_auto_uses_aria2c_when_available(monkeypatch, tmp_path):
-    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
-    calls: list[tuple[str, str, dict]] = []
-
-    def fake_download(url, dest, **kwargs):
-        calls.append((url, str(dest), kwargs))
-        Path(dest).write_bytes(b"aria2c bytes")
-        return Path(dest)
-
-    monkeypatch.setattr(aria2c, "download", fake_download)
-
+def test_download_auto_uses_aria2c_when_available(fake_aria2c, tmp_path):
     with HttpClient() as http:
         assert http.download("https://example.com/thing", tmp_path / "f") == tmp_path / "f"
 
-    assert calls[0][0] == "https://example.com/thing"
-    assert calls[0][2]["user_agent"].startswith("pkit/")
-    assert (tmp_path / "f").read_bytes() == b"aria2c bytes"
+    assert fake_aria2c[0]["url"] == "https://example.com/thing"
+    assert fake_aria2c[0]["user_agent"].startswith("pkit/")
+    assert (tmp_path / "f").read_bytes() == b"x"
 
 
 def test_download_auto_falls_back_to_http_without_aria2c(http_server, tmp_path):
@@ -778,10 +778,7 @@ def test_download_auto_falls_back_to_http_without_aria2c(http_server, tmp_path):
     assert (tmp_path / "f").read_bytes() == b"bytes"
 
 
-def test_download_http_pinned_ignores_available_aria2c(monkeypatch, http_server, tmp_path):
-    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
-    used_aria2c = []
-    monkeypatch.setattr(aria2c, "download", lambda url, dest, **kwargs: used_aria2c.append(url))
+def test_download_http_pinned_ignores_available_aria2c(fake_aria2c, http_server, tmp_path):
     http_server.route("GET", "/thing", text="bytes")
 
     with HttpClient() as http:
@@ -790,7 +787,7 @@ def test_download_http_pinned_ignores_available_aria2c(monkeypatch, http_server,
             == tmp_path / "f"
         )
 
-    assert used_aria2c == []
+    assert fake_aria2c == []
     assert (tmp_path / "f").read_bytes() == b"bytes"
 
 
@@ -806,36 +803,24 @@ def test_download_rejects_unknown_downloader(http_server, tmp_path):
         http.download(f"{http_server.url}/thing", tmp_path / "f", downloader="curl")
 
 
-def test_download_downloader_env_config(monkeypatch, http_server, tmp_path):
+def test_download_downloader_env_config(fake_aria2c, http_server, tmp_path, monkeypatch):
     """PKIT_HTTP_DOWNLOADER pins the engine without touching the call."""
-    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
     monkeypatch.setenv("PKIT_HTTP_DOWNLOADER", "http")
-    used_aria2c = []
-    monkeypatch.setattr(aria2c, "download", lambda url, dest, **kwargs: used_aria2c.append(url))
     http_server.route("GET", "/thing", text="bytes")
 
     with HttpClient() as http:
         http.download(f"{http_server.url}/thing", tmp_path / "f")
 
-    assert used_aria2c == []
+    assert fake_aria2c == []
     assert (tmp_path / "f").read_bytes() == b"bytes"
 
 
-def test_download_aria2c_resolves_the_url_through_the_host_map(monkeypatch, tmp_path):
-    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
-    calls: list[str] = []
-
-    def fake_download(url, dest, **kwargs):
-        calls.append(url)
-        Path(dest).write_bytes(b"x")
-        return Path(dest)
-
-    monkeypatch.setattr(aria2c, "download", fake_download)
+def test_download_aria2c_resolves_the_url_through_the_host_map(fake_aria2c, tmp_path):
     http = HttpClient(host_map={"example.com": "mirror.example.com:8443"})
 
     http.download("https://example.com/thing", tmp_path / "f")
 
-    assert calls == ["https://mirror.example.com:8443/thing"]
+    assert [call["url"] for call in fake_aria2c] == ["https://mirror.example.com:8443/thing"]
 
 
 def test_download_aria2c_failure_maps_to_http_error(monkeypatch, tmp_path):
@@ -854,22 +839,13 @@ def test_download_aria2c_failure_maps_to_http_error(monkeypatch, tmp_path):
     assert "aria2c exited 1" in str(exc.value)
 
 
-def test_download_forwards_progress_to_aria2c(monkeypatch, tmp_path):
-    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
-    seen: list[dict] = []
-
-    def fake_download(url, dest, **kwargs):
-        seen.append(kwargs)
-        Path(dest).write_bytes(b"x")
-        return Path(dest)
-
-    monkeypatch.setattr(aria2c, "download", fake_download)
+def test_download_forwards_progress_to_aria2c(fake_aria2c, tmp_path):
     report = print
 
     with HttpClient() as http:
         http.download("https://example.com/thing", tmp_path / "f", progress=report)
 
-    assert seen[0]["progress"] is report
+    assert fake_aria2c[0]["progress"] is report
 
 
 def test_download_http_reports_progress_samples(http_server, tmp_path):

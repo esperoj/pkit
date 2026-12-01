@@ -62,26 +62,28 @@ usage() { sed -e '1d' -e '/^[^#]/,$d' "$0" | sed 's/^# \{0,1\}//'; }
 
 output="" output_given=0 split_size="1G" level=9 passphrase=0 verify=1 path=""
 recipients=()
+# The word after a value-taking option is its value; the -- separator is a
+# missing value, not a value in its own right.
 while [ $# -gt 0 ]; do
         case $1 in
         -o | --output)
-                [ $# -ge 2 ] || die "$1 needs a value"
+                [ $# -ge 2 ] && [ "$2" != -- ] || die "$1 needs a value"
                 output=$2
                 output_given=1
                 shift 2
                 ;;
         -r | --recipient)
-                [ $# -ge 2 ] || die "$1 needs a value"
+                [ $# -ge 2 ] && [ "$2" != -- ] || die "$1 needs a value"
                 recipients+=("$2")
                 shift 2
                 ;;
         -s | --split)
-                [ $# -ge 2 ] || die "$1 needs a value"
+                [ $# -ge 2 ] && [ "$2" != -- ] || die "$1 needs a value"
                 split_size=$2
                 shift 2
                 ;;
         -l | --level)
-                [ $# -ge 2 ] || die "$1 needs a value"
+                [ $# -ge 2 ] && [ "$2" != -- ] || die "$1 needs a value"
                 level=$2
                 shift 2
                 ;;
@@ -261,7 +263,6 @@ fi
 
 split -b "$split_size" --numeric-suffixes=1 -a 3 -- "$artifact_abs" "$out_abs".part-
 parts=("$out_abs".part-*)
-[ "${#parts[@]}" -ge 2 ] || die "split produced a single chunk (internal error)"
 if [ "$verify" -eq 1 ]; then
         cat -- "${parts[@]}" | cmp -s -- - "$artifact_abs" ||
                 die "verification failed: reassembled chunks differ from $artifact"

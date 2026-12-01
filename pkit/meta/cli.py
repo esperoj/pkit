@@ -4,7 +4,7 @@ pkit meta dump [REPO]                                # database -> <repo>/<table
 pkit meta load [--refresh] [--lang LANG] [SOURCE]    # JSON repo or source URL -> database
 pkit meta migrate                                    # apply pending schema migrations
 pkit meta validate                                   # orphan link rows, duplicate ids/identifiers
-pkit meta query TYPE [--where KEY=VALUE] ...         # list records, one JSON per line
+pkit meta find TYPE [--where KEY=VALUE] ...          # list records, one JSON per line
 """
 
 import argparse
@@ -74,16 +74,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     migrate_cmd.set_defaults(func=_migrate)
 
-    query_cmd = sub.add_parser(
-        "query",
+    find_cmd = sub.add_parser(
+        "find",
         help="List records of one type, filtered; one JSON per line (--json: one array).",
     )
-    query_cmd.add_argument(
+    find_cmd.add_argument(
         "record_type",
         choices=sorted(RECORD_TYPES),
         help="Record type: file, person, software, sound, text, video.",
     )
-    query_cmd.add_argument(
+    find_cmd.add_argument(
         "--where",
         action="append",
         default=None,
@@ -94,18 +94,18 @@ def _build_parser() -> argparse.ArgumentParser:
             "membership; commas make a list (genres=dark,fantasy)."
         ),
     )
-    query_cmd.add_argument("--sort", default="-updated_at", help=_SORT_HELP)
-    query_cmd.add_argument("--limit", type=int, default=None, help="Stop after this many records.")
-    query_cmd.add_argument(
+    find_cmd.add_argument("--sort", default="-updated_at", help=_SORT_HELP)
+    find_cmd.add_argument("--limit", type=int, default=None, help="Stop after this many records.")
+    find_cmd.add_argument(
         "--offset", type=int, default=0, help="Skip this many records first (default: 0)."
     )
-    query_cmd.add_argument(
+    find_cmd.add_argument(
         "--json",
         dest="json_output",
         action="store_true",
         help="Print one JSON array instead of one record per line.",
     )
-    query_cmd.set_defaults(func=_query)
+    find_cmd.set_defaults(func=_find)
     return parser
 
 
@@ -174,7 +174,7 @@ def _where_filters(pairs: Sequence[str] | None) -> dict[str, object] | None:
     return where
 
 
-def _query(args: argparse.Namespace) -> int:
+def _find(args: argparse.Namespace) -> int:
     try:
         where = _where_filters(args.where)
         with MetaDB(readonly=True) as db:

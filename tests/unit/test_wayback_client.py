@@ -258,14 +258,8 @@ def test_close_closes_owned_http(monkeypatch):
     with WaybackClient(lock_file="") as client:
         monkeypatch.setattr(client._http, "close", lambda: called.append(True))
         client.close()
-        assert called == [True]
-
-
-def test_context_manager_closes_owned_http(monkeypatch):
-    called = []
-    with WaybackClient(lock_file="") as client:
-        monkeypatch.setattr(client._http, "close", lambda: called.append(True))
-    assert called == [True]
+    # the explicit close, then the context exit's — the same one close()
+    assert called == [True, True]
 
 
 def test_close_keeps_injected_http(fake_http, monkeypatch):
@@ -329,64 +323,32 @@ def test_locked_creates_file(tmp_path, fake_http):
     client.close()
 
 
-def test_wait_for_availability_immediate(client, monkeypatch):
-    calls = []
+@pytest.mark.parametrize(
+    ("replies", "sleeps"),
+    [
+        ([{"available": "1"}], []),
+        ([{"available": 0}, {"available": 2}], [10.0]),
+        ([{"available": "bogus"}, {"available": 1}], [10.0]),
+    ],
+    ids=["immediate", "polls-until-available", "bad-value"],
+)
+def test_wait_for_availability_polls_until_available(client, monkeypatch, replies, sleeps):
+    queue = list(replies)
+    paths: list[str] = []
+    recorded: list[float] = []
 
     def fake_request(method, path, **kwargs):
-        calls.append(path)
-        return {"available": "1"}
+        paths.append(path)
+        return queue.pop(0)
 
     monkeypatch.setattr(client, "_request", fake_request)
-    monkeypatch.setattr("pkit.wayback.client.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("pkit.wayback.client.time.sleep", lambda seconds: recorded.append(seconds))
 
     client._wait_for_availability()
 
-    assert len(calls) == 1
-    assert calls[0].startswith("/save/status/user")
-
-
-def test_wait_for_availability_polls_until_available(client, monkeypatch):
-    responses = [
-        {"available": 0},
-        {"available": 2},
-    ]
-    sleeps = []
-
-    def fake_request(method, path, **kwargs):
-        return responses.pop(0)
-
-    monkeypatch.setattr(client, "_request", fake_request)
-    monkeypatch.setattr(
-        "pkit.wayback.client.time.sleep",
-        lambda seconds: sleeps.append(seconds),
-    )
-
-    client._wait_for_availability()
-
-    assert sleeps == [10.0]
-    assert responses == []
-
-
-def test_wait_for_availability_handles_bad_available_value(client, monkeypatch):
-    responses = [
-        {"available": "bogus"},
-        {"available": 1},
-    ]
-    sleeps = []
-
-    def fake_request(method, path, **kwargs):
-        return responses.pop(0)
-
-    monkeypatch.setattr(client, "_request", fake_request)
-    monkeypatch.setattr(
-        "pkit.wayback.client.time.sleep",
-        lambda seconds: sleeps.append(seconds),
-    )
-
-    client._wait_for_availability()
-
-    assert sleeps == [10.0]
-    assert responses == []
+    assert recorded == sleeps
+    assert queue == []
+    assert paths[0].startswith("/save/status/user")
 
 
 def test_wait_for_availability_ignores_availability_errors(client, monkeypatch):

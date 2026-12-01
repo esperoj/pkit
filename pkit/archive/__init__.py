@@ -59,11 +59,11 @@ __all__ = [
     "cleanup",
     "copy",
     "drop",
+    "find",
     "fix",
     "forget",
     "get",
     "match",
-    "query",
     "remove_location",
     "verify",
 ]
@@ -565,7 +565,7 @@ def remove_location(
         return tuple(db.remove_location(record_id, location) for record_id in _record_ids(path))
 
 
-def query(
+def find(
     path: str | Path | None = None,
     *,
     location: str | None = None,
@@ -582,9 +582,9 @@ def query(
     record. location keeps records carrying one that starts with it (e.g.
     "wayback:", "ia:"); days, with it, keeps only wayback captures older
     than that many days (the CDX index lags; after about a month, look
-    again) and implies location="wayback:". sort borrows find()'s
-    vocabulary. A read-only connection; reports, never prunes — pipe the
-    ids into verify or batch-run for the doing.
+    again) and implies location="wayback:". sort, limit and offset are
+    the db.find() vocabulary. A read-only connection; reports, never
+    prunes — pipe the ids into verify or batch-run for the doing.
     """
     if days is not None and location is None:
         location = WAYBACK
@@ -615,7 +615,7 @@ def cleanup(
     """Delete staged files older than the safety window (35 days).
 
     Wayback is unreliable for weeks after a capture, so staging is kept as
-    a safety copy until the stale captures have been re-verified (query
+    a safety copy until the stale captures have been re-verified (find
     with --location wayback: --days, then verify — see docs/archive.org)
     and the window has passed. rclone does the age filtering; nothing
     younger is touched.

@@ -43,7 +43,7 @@ def test_help_lists_commands(capsys):
 
     assert exc.value.code == EXIT_OK
     out = capsys.readouterr().out
-    for command in ("add", "fix", "copy", "match", "verify", "query", "drop", "get", "forget"):
+    for command in ("add", "fix", "copy", "match", "verify", "find", "drop", "get", "forget"):
         assert command in out
 
 
@@ -345,49 +345,32 @@ class TtyStderr(io.StringIO):
         return True
 
 
-def test_get_passes_progress_when_stderr_is_a_tty(
-    run_cli, repo, db_path, added, install_backend, monkeypatch
+@pytest.fixture
+def fetchable(repo, db_path, added, install_backend):
+    """The fixture's one object dropped locally, restorable from a fake remote."""
+    backend = install_backend(files=[RemoteFile(location="fake:v1.cbz", hashes=added.identifiers)])
+    backend.store["fake:v1.cbz"] = PAYLOAD
+    with ArchiveDB(db_path) as db:
+        db.register(f"sha256:{added.sha256}", ["fake:v1.cbz"])
+    (repo / ".git" / "pkit-archive" / added.sha256[:2] / added.sha256).unlink()
+    return backend
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "tty", "progress_reaches_backend"),
+    [([], True, True), (["--quiet"], True, False), ([], False, False)],
+    ids=["tty", "quiet", "pipe"],
+)
+def test_get_progress_reporting(
+    run_cli, repo, fetchable, monkeypatch, extra_args, tty, progress_reaches_backend
 ):
-    backend = install_backend(files=[RemoteFile(location="fake:v1.cbz", hashes=added.identifiers)])
-    backend.store["fake:v1.cbz"] = PAYLOAD
-    with ArchiveDB(db_path) as db:
-        db.register(f"sha256:{added.sha256}", ["fake:v1.cbz"])
-    (repo / ".git" / "pkit-archive" / added.sha256[:2] / added.sha256).unlink()
-    tty = TtyStderr()
-    monkeypatch.setattr(sys, "stderr", tty)
+    if tty:
+        monkeypatch.setattr(sys, "stderr", TtyStderr())
 
-    code, _out, _err = run_cli(main, ["get", str(repo / "manga" / "v1.cbz")])
-
-    assert code == EXIT_OK, tty.getvalue()
-    assert backend.progress is not None
-
-
-def test_get_quiet_disables_progress(run_cli, repo, db_path, added, install_backend, monkeypatch):
-    backend = install_backend(files=[RemoteFile(location="fake:v1.cbz", hashes=added.identifiers)])
-    backend.store["fake:v1.cbz"] = PAYLOAD
-    with ArchiveDB(db_path) as db:
-        db.register(f"sha256:{added.sha256}", ["fake:v1.cbz"])
-    (repo / ".git" / "pkit-archive" / added.sha256[:2] / added.sha256).unlink()
-    tty = TtyStderr()
-    monkeypatch.setattr(sys, "stderr", tty)
-
-    code, _out, _err = run_cli(main, ["get", "--quiet", str(repo / "manga" / "v1.cbz")])
-
-    assert code == EXIT_OK, tty.getvalue()
-    assert backend.progress is None
-
-
-def test_get_no_progress_when_stderr_is_a_pipe(run_cli, repo, db_path, added, install_backend):
-    backend = install_backend(files=[RemoteFile(location="fake:v1.cbz", hashes=added.identifiers)])
-    backend.store["fake:v1.cbz"] = PAYLOAD
-    with ArchiveDB(db_path) as db:
-        db.register(f"sha256:{added.sha256}", ["fake:v1.cbz"])
-    (repo / ".git" / "pkit-archive" / added.sha256[:2] / added.sha256).unlink()
-
-    code, _out, _err = run_cli(main, ["get", str(repo / "manga" / "v1.cbz")])
+    code, _out, _err = run_cli(main, ["get", *extra_args, str(repo / "manga" / "v1.cbz")])
 
     assert code == EXIT_OK
-    assert backend.progress is None
+    assert (fetchable.progress is not None) is progress_reaches_backend
 
 
 def test_get_maps_archive_error_to_exit_code(run_cli, repo, monkeypatch):

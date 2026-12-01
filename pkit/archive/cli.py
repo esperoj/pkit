@@ -5,7 +5,7 @@
     pkit archive copy PATH REMOTE         # transfer missing, register
     pkit archive match REMOTE             # register known content, no transfer
     pkit archive verify PATH [REMOTE...]  # report local + remote integrity
-    pkit archive query [PATH] [--location PREFIX] [--days N]
+    pkit archive find [PATH] [--location PREFIX] [--days N]
                                           # list ids: a path's, or the database's
     pkit archive drop PATH                # delete local copy once a remote is proven
     pkit archive get PATH [REMOTE]        # restore a verified copy
@@ -124,38 +124,38 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     verify.set_defaults(func=_verify)
 
-    query = sub.add_parser(
-        "query",
+    find = sub.add_parser(
+        "find",
         parents=[_json_parent()],
         help="List file record ids: a path's, or the whole database, filtered.",
     )
-    query.add_argument(
+    find.add_argument(
         "path",
         nargs="?",
         default=None,
         help="Tree, file, CAS path or 'sha256:<hex>' id (default: every file record).",
     )
-    query.add_argument(
+    find.add_argument(
         "--location",
         default=None,
         help="Only records carrying a location starting with this (e.g. 'wayback:', 'ia:').",
     )
-    query.add_argument(
+    find.add_argument(
         "--days",
         type=float,
         default=None,
         help="Keep only wayback captures older than this many days (implies --location wayback:).",
     )
-    query.add_argument(
+    find.add_argument(
         "--sort",
         default="-updated_at",
         help="id, slug, name, size, sha256, created_at, updated_at; a '-' flips the order (default: -updated_at).",
     )
-    query.add_argument("--limit", type=int, default=None, help="Stop after this many records.")
-    query.add_argument(
+    find.add_argument("--limit", type=int, default=None, help="Stop after this many records.")
+    find.add_argument(
         "--offset", type=int, default=0, help="Skip this many records first (default: 0)."
     )
-    query.set_defaults(func=_query)
+    find.set_defaults(func=_find)
 
     drop = sub.add_parser(
         "drop",
@@ -293,9 +293,9 @@ def _verify_exit(results: tuple[archive.VerifyResult, ...]) -> int:
     return EXIT_OK if results and all(result.ok for result in results) else EXIT_ERROR
 
 
-def _query(args: argparse.Namespace) -> int:
+def _find(args: argparse.Namespace) -> int:
     return _run(
-        archive.query,
+        archive.find,
         json_output=args.json_output,
         plain=lambda records: "\n".join(record.id for record in records) or None,
         path=args.path,

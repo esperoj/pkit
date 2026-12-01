@@ -41,7 +41,7 @@ pkit archive fix PATH                  # re-point links, re-assert perms
 pkit archive copy PATH REMOTE           # transfer missing, register
 pkit archive match REMOTE               # register known content, no transfer
 pkit archive verify PATH [REMOTE...]    # report local + remote integrity
-pkit archive query [PATH] [FILTERS]     # list ids: a path's, or the database's
+pkit archive find [PATH] [FILTERS]      # list ids: a path's, or the database's
 pkit archive drop PATH                  # delete local copy once a remote is proven
 pkit archive get PATH [REMOTE] [--quiet] # restore a verified copy, with progress
 pkit archive forget PATH                # delete records for dangling links
@@ -50,7 +50,7 @@ pkit archive cleanup [--age 35d] [--dry-run] # delete old staged files
 #+end_src
 
 Every command takes ~--json~ for structured output. Plain output is one
-summary line (plus data lines: checks for ~verify~, ids for ~query~,
+summary line (plus data lines: checks for ~verify~, ids for ~find~,
 missing paths for ~fix~, registered locations for ~copy~). ~verify~ prints
 ~location<TAB>status~ per check and exits 1 when any check is not ~ok~ —
 that is the alert a sweep looks for. The database comes from ~[meta]~
@@ -66,7 +66,7 @@ config; the CAS root is found by walking up to ~.git~ (override with
 | ~copy(path, remote)~              | list dest once, transfer only missing, register. Meaningful names.      |
 | ~match(remote)~                   | list dest once, register hashes already known. No transfer.             |
 | ~verify(path, remotes=())~        | report ~ok~ / ~mismatch~ / ~missing~ / ~unknown~ per record. Never prunes. |
-| ~query(path=None, location=None, days=None, ...)~ | list file records: a path's ids, or the database's, filtered; the selector for sweeps. |
+| ~find(path=None, location=None, days=None, ...)~ | list file records: a path's ids, or the database's, filtered; the selector for sweeps. |
 | ~drop(path)~                      | verify one remote live, then delete the object. Link stays dangling.    |
 | ~get(path, remote=None, progress=None)~ | restore an object; the download is verified before it enters the CAS. |
 | ~forget(path)~                    | delete records for dangling links. Refuses while the object exists.     |
@@ -144,9 +144,9 @@ Staging uses the rclone remote ~pkit-archive:~ (invoked through
 ~pkit.lib.rclone~). Staging is *temporary and never registered as a location* —
 only the Wayback capture is.
 
-* Query and sweep
+* Find and sweep
 
-~query~ is the light wrapper over the records database — a selector, never
+~find~ is the light wrapper over the records database — a selector, never
 a doer: it resolves ~path~ exactly like ~verify~ (a tree — one id per
 CAS link, deduped — a file, a CAS path or a ~sha256:<hex>~ id) or lists
 every file record, then filters:
@@ -156,7 +156,7 @@ every file record, then filters:
 - ~--days N~ — with it, only wayback captures older than N days (the CDX
   index lags; after about a month, look again); implies
   ~--location wayback:~.
-- ~--sort~, ~--limit~, ~--offset~ — find()'s vocabulary (~-updated_at~
+- ~--sort~, ~--limit~, ~--offset~ — db.find()'s vocabulary (~-updated_at~
   default; ~-size~, ~created_at~, ...).
 
 Plain output is one record id per line, ~--json~ the full records; a
@@ -164,13 +164,13 @@ read-only connection, so parallel work never contends for the write lock.
 Pipe the ids into ~verify~ or any other tool:
 
 #+begin_src sh
-pkit archive query --location wayback: --days 32 |   # stale captures
+pkit archive find --location wayback: --days 32 |   # stale captures
   batch-run --delay 5 -- 'pkit archive verify {} wayback:'
-pkit archive query ~/manga |                          # a tree's content
+pkit archive find ~/manga |                           # a tree's content
   batch-run --shard "$(date +%-d)" -- 'pkit archive verify {}'
 #+end_src
 
-That is the whole sweep system: ~query~ selects, ~verify~ checks, and
+That is the whole sweep system: ~find~ selects, ~verify~ checks, and
 ~batch-run~ loops, resumes and shards (see [[file:scripts.org][docs/scripts.org]]).
 
 Wayback captures are registered unverified because CDX indexing lags. The
@@ -180,7 +180,7 @@ monthly rhythm:
    monthly cycle:
 
 #+begin_src sh
-pkit archive query ~/manga |
+pkit archive find ~/manga |
   batch-run --shard "$(date +%-d)" --delay 5 --log logs/verify-$(date +%Y-%m).tsv \
     -- 'pkit archive verify {}'
 #+end_src
@@ -189,7 +189,7 @@ pkit archive query ~/manga |
    look, straight from the database (no tree walk):
 
 #+begin_src sh
-pkit archive query --location wayback: --days 32 |
+pkit archive find --location wayback: --days 32 |
   batch-run --delay 5 --log logs/verify-wayback-$(date +%Y-%m).tsv \
     -- 'pkit archive verify {} wayback:'
 #+end_src
@@ -209,7 +209,7 @@ scripts/archive-pack -r age1... -s 100M big-dir/   # zip, encrypted, chunked
 
 See [[file:scripts.org][docs/scripts.org]]. ~drop~ always verifies one location live, so an
 unverified registration can never authorize a deletion. ~verify~ and
-~query~ open the database read-only, so parallel sweeps never
+~find~ open the database read-only, so parallel sweeps never
 contend for the SQLite write lock.
 
 * Git workflow

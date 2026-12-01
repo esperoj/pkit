@@ -126,20 +126,15 @@ class FakeHttpClient(HttpClient):
     def _serve(self, outcome: dict[str, Any], url: str) -> Response:
         if outcome["error"] is not None:
             raise outcome["error"]
+        status = outcome["status"]
         response = FakeResponse(
-            status_code=outcome["status"],
+            status_code=status,
             json=outcome["json"],
             text=outcome["text"],
             content=outcome["content"],
         )
-        status = response.status_code
-        assert status is not None  # FakeResponse always sets it
         if status >= 400:
-            raise HttpError(
-                f"HTTP {status}: {url}",
-                status_code=status,
-                body=response.text,
-            )
+            raise HttpError(f"HTTP {status}: {url}", status_code=status, body=response.text)
         return response
 
     def _take(self, method: str, url: str) -> dict[str, Any]:

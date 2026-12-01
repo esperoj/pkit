@@ -220,20 +220,24 @@ update docs and tests too.
 * DONE remove pkit archive verify_wayback
   - Removed whole: the SDK function, the CLI subcommand and
     =ArchiveDB.wayback_stale=. It was a hardcoded workflow in a toolbox that
-    now composes: =pkit archive query --location wayback: --days 32 |
+    now composes: =pkit archive find --location wayback: --days 32 |
     batch-run -- 'pkit archive verify {} wayback:'= is the same sweep, tunable
-    per month (see the query and batch-run items). =cleanup= keeps its place
+    per month (see the find and batch-run items). =cleanup= keeps its place
     in the rhythm; its docstring now points at the combo.
 * DONE add query cli to pkit meta borrow idea from git annex or other or its own api
 It might be simplest and good to be similar to the lib api like other make cli light wraper
 so name and term and api might need to be simmilar to pkit.meta.db ?
-  - =pkit meta query TYPE [--where KEY=VALUE] [--sort] [--limit] [--offset]
+  - =pkit meta find TYPE [--where KEY=VALUE] [--sort] [--limit] [--offset]
     [--json]= — exactly =db.find='s vocabulary, like every other CLI here is a
     thin shell over its SDK. TYPE is one of the record type names; ~--where~
     is repeatable and ANDed, a comma-separated value becomes the list find
     turns into =IN= / membership. Plain output is one record per line as
     JSON (the streaming form of a dump), ~--json~ one array. Read-only
     connection; unknown types, sorts and fields are usage errors.
+  - Follow-up (one verb, API and CLI): the subcommand is =find= now, not
+    =query= — the API is =find= (=db.find=, =pkit.archive.find=), so the
+    CLIs say =find= too (=pkit meta find=, =pkit archive find=; wayback's
+    =cdx query= stays, it is the CDX API's own verb).
 * DONE pkit verify and batch verify need to change
 the idea is sometimes i want to verify all local file
 sometimes files exist on some remotes
@@ -247,9 +251,9 @@ if verify do one job well, the rest is jusr combine with other tool like batch r
 so remove batch verify since i want to use modular approach instead.
   - =verify= already did its one job well (a path resolves a tree, a link —
     dead links included — a CAS file name or a bare id) and stays as it is.
-    The selection moves to =pkit archive query=: =--location PREFIX=, ~--days
+    The selection moves to =pkit archive find=: =--location PREFIX=, ~--days
     N~ (wayback capture age), the =-sort/-limit/-offset= of =find()=, or a
-    tree's ids — one id per content, deduped, so =query TREE | batch-run
+    tree's ids — one id per content, deduped, so =find TREE | batch-run
     -- 'pkit archive verify {}'= replaces =batch-verify='s collection pass.
     =scripts/batch-verify= is deleted (tests too); no workflow is lost —
     they are now composed on the spot instead of hardcoded.
@@ -264,11 +268,20 @@ so remove batch-verify too
     every run, whatever the order, and the M shards of a stream cover it
     exactly once. A bare N means =N/31=, one daily shard of a monthly cycle.
     Shards of one command share its default log; each shard only ever
-    submits its own items, so resume and retry behave unchanged. With query
+    submits its own items, so resume and retry behave unchanged. With find
     and verify this is the whole workflow system — see docs/archive.org
-    (“Query and sweep”) and docs/scripts.org.
+    ("Find and sweep") and docs/scripts.org.
+  - Follow-up (CI green again, three findings): first, ~--shard -- ...~ was
+    parsed as =--shard= taking ~--~ as its value — both scripts now refuse
+    the ~--~ separator as an option value ("needs a value"). Second, the
+    shard tests assumed untagged output, but =parallel --tag= prefixes each
+    line with the item and a tab — =outputs()= reads past the tab now. The
+    NUL-separated stdin test feeds bytes the helper now passes through
+    instead of crashing =text=True=; the zip member list is sorted (zip
+    stores directory-walk order, and the CI container's readdir order is
+    not the dev box's).
 * DONE move readme.org in scripts into a docs in docs folder for consistency
   - =scripts/README.org= is now =docs/scripts.org= (rewritten for the
-    current scripts: batch-run with ~--shard~, the query/verify/batch-run
+    current scripts: batch-run with ~--shard~, the find/verify/batch-run
     combos, the new archive-pack contract). README.org, docs/archive.org,
     docs/meta.org and =test_scripts.py= link to the new home.

@@ -70,25 +70,27 @@ usage() {
 }
 
 log="" jobs=4 delay=0 fresh=0 shard="" shard_given=0
+# The word after a value-taking option is its value; the -- separator is a
+# missing value, not a value in its own right.
 while [ $# -gt 0 ]; do
         case $1 in
         --log)
-                [ $# -ge 2 ] || die "--log needs a file path"
+                [ $# -ge 2 ] && [ "$2" != -- ] || die "$1 needs a value"
                 log=$2
                 shift 2
                 ;;
         --jobs)
-                [ $# -ge 2 ] || die "--jobs needs a number"
+                [ $# -ge 2 ] && [ "$2" != -- ] || die "$1 needs a value"
                 jobs=$2
                 shift 2
                 ;;
         --delay)
-                [ $# -ge 2 ] || die "--delay needs seconds"
+                [ $# -ge 2 ] && [ "$2" != -- ] || die "$1 needs a value"
                 delay=$2
                 shift 2
                 ;;
         --shard)
-                [ $# -ge 2 ] || die "--shard needs a value"
+                [ $# -ge 2 ] && [ "$2" != -- ] || die "$1 needs a value"
                 shard=$2
                 shard_given=1
                 shift 2

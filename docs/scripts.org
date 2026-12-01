@@ -65,7 +65,7 @@ one daily slice of a monthly cycle:
 
 #+begin_src sh
 # verify 1/31 of the archive every day, gentle with the Wayback rate limit
-pkit archive query ~/manga | batch-run --shard "$(date +%-d)" --delay 5 \
+pkit archive find ~/manga | batch-run --shard "$(date +%-d)" --delay 5 \
   --log logs/verify-$(date +%Y-%m).tsv -- 'pkit archive verify {}'
 #+end_src
 
@@ -73,25 +73,25 @@ Shards of one command share its default log: each shard only ever
 submits its own items, and jobs finished by other shards are simply
 never re-run.
 
-** query + batch-run — the composable workflow
+** find + batch-run — the composable workflow
 
-~pkit archive query~ selects record ids (~--location~, ~--days~, ~--sort~,
+~pkit archive find~ selects record ids (~--location~, ~--days~, ~--sort~,
 ~--limit~; or a tree's ids), ~pkit archive verify~ checks one id or tree,
 and ~batch-run~ provides the resumable parallel loop. Combined:
 
 #+begin_src sh
 # every record with a wayback capture older than 32 days: re-verify it
-pkit archive query --location wayback: --days 32 |
+pkit archive find --location wayback: --days 32 |
   batch-run --delay 5 -- 'pkit archive verify {} wayback:'
 
 # only what some remote holds
-pkit archive query --location ia: | batch-run -- 'pkit archive verify {}'
+pkit archive find --location ia: | batch-run -- 'pkit archive verify {}'
 
 # the newest 20 records
-pkit archive query --sort -updated_at --limit 20 | batch-run -- 'pkit archive verify {}'
+pkit archive find --sort -updated_at --limit 20 | batch-run -- 'pkit archive verify {}'
 #+end_src
 
-No hardcoded verify workflows: a sweep is query's filters plus batch-run's
+No hardcoded verify workflows: a sweep is find's filters plus batch-run's
 ~--shard~/~--delay~, tuned per month.
 
 ** archive-pack

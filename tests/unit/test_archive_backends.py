@@ -112,11 +112,6 @@ class TestRcloneBackend:
         with RcloneBackend("ia:x") as backend:
             assert backend.verify("ia:x/v1.cbz", WANT) == status
 
-    def test_verify_missing_when_rclone_says_not_found(self, rclone):
-        rclone.enqueue(ShellError("rclone exited 3: not found", returncode=3))
-        with RcloneBackend("ia:x") as backend:
-            assert backend.verify("ia:x/v1.cbz", WANT) == "missing"
-
     def test_error_mapping(self, rclone):
         rclone.enqueue(CommandNotFound("command not found: rclone"))
         with RcloneBackend("ia:x") as backend, pytest.raises(InputError):

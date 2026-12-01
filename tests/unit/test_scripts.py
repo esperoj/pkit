@@ -127,8 +127,9 @@ def big_tree(tmp_path: Path) -> Path:
 
 
 def members(archive: Path) -> list[str]:
-    """Entry names of a zip, exactly as unzip lists them."""
-    return (
+    """Entry names of a zip, sorted: zip's own order is directory-walk order,
+    which the filesystem is free to change."""
+    return sorted(
         subprocess.run(["unzip", "-Z", "-1", str(archive)], capture_output=True, check=True)
         .stdout.decode()
         .splitlines()
@@ -456,7 +457,7 @@ class TestArchivePackPreservation:
         source = rich_tree(tmp_path)
         out = tmp_path / "out.zip"
         assert run_script("archive-pack", "-o", str(out), str(source)).returncode == 0
-        assert sorted(members(out)) == [
+        assert members(out) == [
             "book/",
             "book/a.txt",
             "book/link.txt",
@@ -599,14 +600,19 @@ class _Batch:
     """Shared driver for the batch-run tests (no test methods)."""
 
     def run(self, *args, items=None, cwd=None):
-        return subprocess.run(
+        """One batch-run call. items may be bytes (NUL-separated) or text."""
+        binary = isinstance(items, bytes)
+        result = subprocess.run(
             [BASH, str(SCRIPTS / "batch-run"), *args],
             input=items,
             capture_output=True,
-            text=True,
+            text=not binary,
             check=False,
             cwd=None if cwd is None else str(cwd),
         )
+        if binary:
+            result.stdout, result.stderr = result.stdout.decode(), result.stderr.decode()
+        return result
 
     def joblog_rows(self, log: Path):
         return [
@@ -785,22 +791,27 @@ class TestBatchRunShard(_Batch):
     def stream(self):
         return "\n".join(self.ITEMS) + "\n"
 
+    def shard_run(self, shard, log, items=None):
+        """The class's standard batch: echo got-{} over the items, sharded."""
+        return self.run(
+            "--shard",
+            str(shard),
+            "--log",
+            str(log),
+            "--",
+            "echo",
+            "got-{}",
+            items=self.stream if items is None else items,
+        )
+
     def outputs(self, result):
-        return {line for line in result.stdout.splitlines() if line.startswith("got-")}
+        # parallel --tag prefixes each line with the item and a tab
+        return {line.partition("\t")[2] for line in result.stdout.splitlines()}
 
     def test_shards_partition_the_stream_exactly_once(self, tmp_path):
         seen = set()
         for n in (1, 2, 3):
-            result = self.run(
-                "--shard",
-                f"{n}/3",
-                "--log",
-                str(tmp_path / f"s{n}.tsv"),
-                "--",
-                "echo",
-                "got-{}",
-                items=self.stream,
-            )
+            result = self.shard_run(f"{n}/3", tmp_path / f"s{n}.tsv")
             assert result.returncode == 0, result.stderr
             shard = self.outputs(result)
             assert not shard & seen, "a shard repeated another shard's item"
@@ -810,78 +821,28 @@ class TestBatchRunShard(_Batch):
     def test_shard_is_stable_across_runs_and_orders(self, tmp_path):
         shuffled = list(self.ITEMS)
         random.Random(7).shuffle(shuffled)
-        first = self.run(
-            "--shard",
-            "1/4",
-            "--log",
-            str(tmp_path / "a.tsv"),
-            "--",
-            "echo",
-            "got-{}",
-            items=self.stream,
-        )
-        second = self.run(
-            "--shard",
-            "1/4",
-            "--log",
-            str(tmp_path / "b.tsv"),
-            "--",
-            "echo",
-            "got-{}",
-            items="\n".join(shuffled) + "\n",
-        )
+        first = self.shard_run("1/4", tmp_path / "a.tsv")
+        second = self.shard_run("1/4", tmp_path / "b.tsv", "\n".join(shuffled) + "\n")
         assert self.outputs(first) == self.outputs(second)
 
     def test_bare_shard_number_means_a_day_of_31(self, tmp_path):
-        a = self.run(
-            "--shard",
-            "5",
-            "--log",
-            str(tmp_path / "a.tsv"),
-            "--",
-            "echo",
-            "got-{}",
-            items=self.stream,
-        )
-        b = self.run(
-            "--shard",
-            "5/31",
-            "--log",
-            str(tmp_path / "b.tsv"),
-            "--",
-            "echo",
-            "got-{}",
-            items=self.stream,
-        )
+        a = self.shard_run(5, tmp_path / "a.tsv")
+        b = self.shard_run("5/31", tmp_path / "b.tsv")
         assert a.returncode == 0 and b.returncode == 0
         assert self.outputs(a) == self.outputs(b)
 
     def test_shard_works_with_nul_separated_items(self, tmp_path):
-        stream = "\0".join(self.ITEMS) + "\0"
         seen = set()
         for n in (1, 2):
-            result = self.run(
-                "--shard",
-                f"{n}/2",
-                "--log",
-                str(tmp_path / f"n{n}.tsv"),
-                "--",
-                "echo",
-                "got-{}",
-                items=stream,
-            )
+            result = self.shard_run(f"{n}/2", tmp_path / f"n{n}.tsv", "\0".join(self.ITEMS) + "\0")
             assert result.returncode == 0, result.stderr
             seen |= self.outputs(result)
         assert seen == {f"got-{item}" for item in self.ITEMS}
 
     def test_shard_resumes_its_own_items(self, tmp_path):
         log = tmp_path / "s.tsv"
-        first = self.run(
-            "--shard", "1/2", "--log", str(log), "--", "echo", "got-{}", items=self.stream
-        )
-        second = self.run(
-            "--shard", "1/2", "--log", str(log), "--", "echo", "got-{}", items=self.stream
-        )
+        first = self.shard_run("1/2", log)
+        second = self.shard_run("1/2", log)
         assert first.returncode == 0 and second.returncode == 0, second.stderr
         assert not self.outputs(second)  # every item of the shard already ran
         skipped = int(second.stderr.split(" skipped")[0].rsplit(", ", 1)[-1])
@@ -889,9 +850,7 @@ class TestBatchRunShard(_Batch):
 
     @pytest.mark.parametrize("shard", ["5/3", "abc", "0/4", "1/0", "/4", "", "3/"])
     def test_invalid_shard_fails_cleanly(self, tmp_path, shard):
-        result = self.run(
-            "--shard", shard, "--log", str(tmp_path / "v.tsv"), "--", "echo", "{}", items="x\n"
-        )
+        result = self.shard_run(shard, tmp_path / "v.tsv", "x\n")
         assert result.returncode == 2, shard
         assert "invalid shard" in result.stderr
 
@@ -901,8 +860,6 @@ class TestBatchRunShard(_Batch):
         assert "needs a value" in result.stderr
 
     def test_shard_of_empty_stdin_is_a_clean_no_op(self, tmp_path):
-        result = self.run(
-            "--shard", "1/2", "--log", str(tmp_path / "v.tsv"), "--", "echo", "{}", items=""
-        )
+        result = self.shard_run("1/2", tmp_path / "v.tsv", "")
         assert result.returncode == 0
         assert "0 items" in result.stderr

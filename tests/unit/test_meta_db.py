@@ -45,9 +45,14 @@ MIGRATIONS = [
 
 
 @pytest.fixture
-def db(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path) as meta:
+def db_file(tmp_path):
+    """The default records.db path the lifecycle tests connect to."""
+    return tmp_path / "records.db"
+
+
+@pytest.fixture
+def db(db_file):
+    with MetaDB(db_file) as meta:
         yield meta
 
 
@@ -479,9 +484,8 @@ def test_delete_removes_rows_and_links(db):
     assert db.validate() == []
 
 
-def test_validate_reports_orphans_and_duplicates(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path) as meta:
+def test_validate_reports_orphans_and_duplicates(db_file):
+    with MetaDB(db_file) as meta:
         meta.put(Text(id="t1", title="x", author_ids=["ghost"]))
         meta.put(Person(id="p1", name="A", identifiers=["wikidata:Q42"]))
         meta.put(Person(id="p2", name="B", identifiers=["wikidata:Q42"]))
@@ -496,9 +500,8 @@ def test_validate_reports_orphans_and_duplicates(tmp_path):
     assert "duplicate identifier 'wikidata:Q42' in 'persons'" in issues
 
 
-def test_validate_reports_duplicate_sha256_but_not_sha1_or_md5(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path) as meta:
+def test_validate_reports_duplicate_sha256_but_not_sha1_or_md5(db_file):
+    with MetaDB(db_file) as meta:
         meta.put(File(id=ID, size=1, sha256=SHA256))
         meta.put(File(id=f"sha256:{'d' * 64}", size=1, sha256=SHA256, sha1=SHA1))
         meta.put(File(id=f"sha256:{'e' * 64}", size=1, sha1=SHA1, md5=MD5))
@@ -513,36 +516,33 @@ def test_validate_reports_duplicate_sha256_but_not_sha1_or_md5(tmp_path):
 # --- lifecycle: context, commit, close ----------------------------------------
 
 
-def test_context_exit_rolls_back_on_error(tmp_path):
-    path = tmp_path / "records.db"
-    with pytest.raises(RuntimeError), MetaDB(path) as meta:
+def test_context_exit_rolls_back_on_error(db_file):
+    with pytest.raises(RuntimeError), MetaDB(db_file) as meta:
         meta.put(Person(id="p1", name="Jun"))
         raise RuntimeError("boom")
 
-    with MetaDB(path) as meta:
+    with MetaDB(db_file) as meta:
         assert meta.get("p1") is None
 
 
-def test_commit_persists_inside_session(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path) as meta:
+def test_commit_persists_inside_session(db_file):
+    with MetaDB(db_file) as meta:
         meta.put(Person(id="p1", name="Jun"))
         meta.commit()
 
-        with MetaDB(path) as other:
+        with MetaDB(db_file) as other:
             assert other.get("p1") is not None
 
 
-def test_close_without_context_manager_persists_commits(tmp_path):
-    path = tmp_path / "records.db"
-    db = MetaDB(path)
+def test_close_without_context_manager_persists_commits(db_file):
+    db = MetaDB(db_file)
     try:
         db.put(Person(id="p1", name="Jun"))
         db.commit()
     finally:
         db.close()
 
-    with MetaDB(path) as meta:
+    with MetaDB(db_file) as meta:
         assert meta.get("p1") is not None
 
 
@@ -560,29 +560,26 @@ def test_path_defaults_to_config(tmp_path, monkeypatch):
 # --- migrations ----------------------------------------------------------------
 
 
-def test_migrations_apply_once(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path):
+def test_migrations_apply_once(db_file):
+    with MetaDB(db_file):
         pass
-    with MetaDB(path) as meta:
+    with MetaDB(db_file) as meta:
         names = [row[0] for row in meta.conn.execute("SELECT name FROM _migrations")]
 
     assert names == MIGRATIONS
 
 
-def test_migrate_reports_each_applied_name(tmp_path):
-    path = tmp_path / "records.db"
-    with closing(lib_sqlite.connect(path)) as conn:
+def test_migrate_reports_each_applied_name(db_file):
+    with closing(lib_sqlite.connect(db_file)) as conn:
         applied = lib_sqlite.migrate(conn, "pkit/meta/migrations")
 
     assert applied == MIGRATIONS
-    with closing(lib_sqlite.connect(path)) as conn:
+    with closing(lib_sqlite.connect(db_file)) as conn:
         assert lib_sqlite.migrate(conn, "pkit/meta/migrations") == []
 
 
-def test_migrate_reports_only_new_files(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path):
+def test_migrate_reports_only_new_files(tmp_path, db_file):
+    with MetaDB(db_file):
         pass
 
     extra = tmp_path / "extra"
@@ -591,13 +588,12 @@ def test_migrate_reports_only_new_files(tmp_path):
         "CREATE TABLE IF NOT EXISTS baseline (id TEXT);\n", encoding="utf-8"
     )
 
-    with closing(lib_sqlite.connect(path)) as conn:
+    with closing(lib_sqlite.connect(db_file)) as conn:
         assert lib_sqlite.migrate(conn, extra) == ["0000_baseline.sql"]
 
 
-def test_migrate_skips_concurrently_applied(tmp_path, monkeypatch):
+def test_migrate_skips_concurrently_applied(monkeypatch, db_file):
     """A second migrator that raced ahead must not crash or double-apply."""
-    path = tmp_path / "records.db"
     real_read_text = Path.read_text
     state = {"injected": False, "busy": False}
 
@@ -605,26 +601,25 @@ def test_migrate_skips_concurrently_applied(tmp_path, monkeypatch):
         if self.name == "0001_files.sql" and not state["injected"] and not state["busy"]:
             state["busy"] = True
             try:
-                with closing(lib_sqlite.connect(path)) as other:
+                with closing(lib_sqlite.connect(db_file)) as other:
                     lib_sqlite.migrate(other, "pkit/meta/migrations")
                 state["injected"] = True
             finally:
                 state["busy"] = False
         return real_read_text(self, *args, **kwargs)
 
-    with closing(lib_sqlite.connect(path)) as conn:
+    with closing(lib_sqlite.connect(db_file)) as conn:
         monkeypatch.setattr(Path, "read_text", racing_read_text)
         applied = lib_sqlite.migrate(conn, "pkit/meta/migrations")
 
     assert applied == []
-    with closing(lib_sqlite.connect(path, readonly=True)) as conn:
+    with closing(lib_sqlite.connect(db_file, readonly=True)) as conn:
         count = conn.execute("SELECT count(*) FROM _migrations").fetchone()[0]
     assert count == len(MIGRATIONS)
 
 
-def test_migrations_create_expected_indexes(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path) as meta:
+def test_migrations_create_expected_indexes(db_file):
+    with MetaDB(db_file) as meta:
         indexes = {
             row[0]
             for row in meta.conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")
@@ -643,27 +638,26 @@ def test_migrations_create_expected_indexes(tmp_path):
     } <= indexes
 
 
-def test_files_table_has_hash_and_name_columns(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path) as meta:
+def test_files_table_has_hash_and_name_columns(db_file):
+    with MetaDB(db_file) as meta:
         columns = {row[1] for row in meta.conn.execute("PRAGMA table_info(files)")}
 
     assert {"name", "sha256", "sha1", "md5"} <= columns
 
 
-def test_migrate_with_missing_directory_returns_empty(tmp_path):
-    with closing(lib_sqlite.connect(tmp_path / "records.db")) as conn:
+def test_migrate_with_missing_directory_returns_empty(tmp_path, db_file):
+    with closing(lib_sqlite.connect(db_file)) as conn:
         assert lib_sqlite.migrate(conn, tmp_path / "no-such-dir") == []
 
 
 @pytest.mark.parametrize("migrations", ["missing-dir", "empty-dir"], ids=["missing", "empty"])
-def test_connect_skips_migration_without_sql_files(tmp_path, migrations):
+def test_connect_skips_migration_without_sql_files(tmp_path, migrations, db_file):
     """A missing or empty migrations dir connects fine and builds no tables."""
     directory = tmp_path / migrations
     if migrations == "empty-dir":
         directory.mkdir()
 
-    with MetaDB(tmp_path / "records.db", migrations_dir=directory) as db:
+    with MetaDB(db_file, migrations_dir=directory) as db:
         tables = db.conn.execute(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table'"
         ).fetchone()[0]
@@ -676,9 +670,8 @@ def test_connect_skips_migration_without_sql_files(tmp_path, migrations):
 # test_lib_sqlite.py: it exercises pkit.lib.sqlite.migrate directly.)
 
 
-def test_connect_executes_zero_writes_when_current(tmp_path, monkeypatch):
-    path = tmp_path / "records.db"
-    with MetaDB(path):
+def test_connect_executes_zero_writes_when_current(monkeypatch, db_file):
+    with MetaDB(db_file):
         pass
 
     statements: list[str] = []
@@ -690,7 +683,7 @@ def test_connect_executes_zero_writes_when_current(tmp_path, monkeypatch):
         return conn
 
     monkeypatch.setattr(sqlite3, "connect", traced_connect)
-    with MetaDB(path) as db:
+    with MetaDB(db_file) as db:
         assert db.get("nope") is None
         assert db.find(Person) == []
 
@@ -707,21 +700,19 @@ def test_connect_executes_zero_writes_when_current(tmp_path, monkeypatch):
     assert any("sqlite_master" in statement for statement in statements)
 
 
-def test_readonly_opens_read_only(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path) as db:
+def test_readonly_opens_read_only(db_file):
+    with MetaDB(db_file) as db:
         db.put(Person(id="p1", name="Jun"))
 
-    with MetaDB(path, readonly=True) as ro:
+    with MetaDB(db_file, readonly=True) as ro:
         assert ro.get("p1") is not None
         assert ro.readonly is True
         with pytest.raises(sqlite3.OperationalError):
             ro.put(Person(id="p2", name="Mai"))
 
 
-def test_readonly_never_migrates(tmp_path):
-    path = tmp_path / "records.db"
-    with MetaDB(path):
+def test_readonly_never_migrates(tmp_path, db_file):
+    with MetaDB(db_file):
         pass
     # A new pending migration must not be applied through a readonly handle.
     extra = tmp_path / "extra"
@@ -730,31 +721,29 @@ def test_readonly_never_migrates(tmp_path):
         "CREATE TABLE IF NOT EXISTS extra (id TEXT);\n", encoding="utf-8"
     )
 
-    with MetaDB(path, readonly=True, migrations_dir=extra) as ro:
+    with MetaDB(db_file, readonly=True, migrations_dir=extra) as ro:
         table = ro.conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'extra'"
         ).fetchone()
     assert table is None
 
 
-def test_readonly_missing_file_creates_schema(tmp_path):
-    path = tmp_path / "records.db"
+def test_readonly_missing_file_creates_schema(db_file):
 
-    with MetaDB(path, readonly=True) as db:
+    with MetaDB(db_file, readonly=True) as db:
         assert db.find(Person) == []
         assert db.validate() == []
 
-    assert path.exists()
-    with MetaDB(path, readonly=True) as db:
+    assert db_file.exists()
+    with MetaDB(db_file, readonly=True) as db:
         assert db.readonly is True  # created once, read-only afterwards
 
 
-def test_readonly_zero_writes_while_writer_holds_transaction(tmp_path, monkeypatch):
-    path = tmp_path / "records.db"
-    with MetaDB(path) as db:
+def test_readonly_zero_writes_while_writer_holds_transaction(monkeypatch, db_file):
+    with MetaDB(db_file) as db:
         db.put(Person(id="p1", name="Jun"))
 
-    writer = sqlite3.connect(str(path))
+    writer = sqlite3.connect(str(db_file))
     writer.execute("BEGIN IMMEDIATE")
     writer.execute("INSERT INTO persons(id, slug, name) VALUES ('p9', 'p9', 'Busy')")
 
@@ -768,7 +757,7 @@ def test_readonly_zero_writes_while_writer_holds_transaction(tmp_path, monkeypat
 
     try:
         monkeypatch.setattr(sqlite3, "connect", traced_connect)
-        with MetaDB(path, readonly=True) as ro:
+        with MetaDB(db_file, readonly=True) as ro:
             # Committed data is readable while the writer holds the lock.
             assert ro.get("p1") is not None
     finally:
