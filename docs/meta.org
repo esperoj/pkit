@@ -26,8 +26,8 @@ database read-only.
 * GUI (datasette, optional)
 
 ~pkit meta gui~ opens the database in [[https://datasette.io][datasette]]
-(1.0+, the ~gui~ extra: ~pip install 'pkit[gui]'~, or ~pipx inject pkit
-datasette~ on a pipx install) with every table writable: Datasette 1.0's
+(1.0a46+, the ~gui~ extra: ~pip install 'pkit[gui]'~, or ~pipx inject pkit
+'datasette>=1.0a46'~ on a pipx install) with every table writable: Datasette 1.0's
 permission system grants the unauthenticated actor — the local browser,
 since the server binds ~127.0.0.1~ — the row-level actions
 (~insert-row~, ~update-row~, ~delete-row~, ~execute-write-sql~) on all of

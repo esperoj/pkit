@@ -32,8 +32,9 @@ def serve(monkeypatch):
 
 @pytest.fixture
 def installed(monkeypatch):
-    """datasette present, whatever the venv actually has."""
+    """datasette present at the minimum supported version, whatever the venv has."""
     monkeypatch.setattr(gui, "find_spec", lambda name: object())
+    monkeypatch.setattr(gui.metadata, "version", lambda name: gui._MIN_DATASETTE)
 
 
 def test_write_actions_are_the_row_level_ones():
@@ -102,3 +103,43 @@ def test_gui_without_datasette_is_a_usage_error(monkeypatch):
 
     with pytest.raises(ValueError, match=r"pkit\[gui\]"):
         gui.gui(db_path="unused.db")
+
+
+def test_gui_with_old_datasette_names_the_required_version(monkeypatch):
+    """0.65 is the stable release; the write permissions need 1.0."""
+    monkeypatch.setattr(gui, "find_spec", lambda name: object())
+    monkeypatch.setattr(gui.metadata, "version", lambda name: "0.65.6")
+
+    with pytest.raises(ValueError, match=r"too old.*>=1\.0a46"):
+        gui.gui(db_path="unused.db")
+
+
+def test_gui_trusts_importable_datasette_without_distribution_metadata(
+    installed, serve, monkeypatch, db_path
+):
+    def missing(name):
+        raise gui.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(gui.metadata, "version", missing)
+
+    assert gui.gui(db_path=db_path) == 0
+
+
+@pytest.mark.parametrize(
+    ("version", "supported"),
+    [
+        ("1.0a46", True),
+        ("1.0a45", False),
+        ("1.0b1", True),
+        ("1.0", True),
+        ("1", True),
+        ("0.65.6", False),
+        ("not-a-version", True),
+    ],
+)
+def test_datasette_version_gate(version, supported):
+    assert gui._at_least(version, gui._MIN_DATASETTE) is supported
+
+
+def test_datasette_version_gate_trusts_an_unparseable_minimum():
+    assert gui._at_least("1.0", "not-a-version") is True

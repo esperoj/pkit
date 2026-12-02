@@ -732,6 +732,10 @@ class TestBatchRun(_Batch):
     def test_interrupted_batch_resumes_without_repeating(self, tmp_path):
         log = tmp_path / "batch.tsv"
         items = "\n".join(str(i) for i in range(1, 13)) + "\n"
+        # Two jobs finish immediately; the rest block, so the interrupt always
+        # lands after some work but before the batch can drain, even on a
+        # loaded CI machine (a fixed sleep here was flaky under xdist).
+        command = "case {} in 1|2) sleep 0.1;; *) sleep 30;; esac; echo done-{}"
 
         proc = subprocess.Popen(
             [
@@ -742,7 +746,7 @@ class TestBatchRun(_Batch):
                 "--jobs",
                 "2",
                 "--",
-                "sleep 0.4; echo done-{}",
+                command,
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
@@ -753,10 +757,18 @@ class TestBatchRun(_Batch):
         assert proc.stdin is not None
         proc.stdin.write(items)
         proc.stdin.close()
-        time.sleep(1.2)  # ~2 of the 12 jobs finish
+
+        def rows():
+            return self.joblog_rows(log) if log.is_file() else []
+
+        deadline = time.monotonic() + 15
+        while len(rows()) < 2 and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(rows()) >= 2
+
         os.killpg(proc.pid, signal.SIGINT)
         proc.wait(timeout=10)
-        done_before = len(self.joblog_rows(log))
+        done_before = len(rows())
         assert 0 < done_before < 12
 
         resumed = subprocess.run(

@@ -308,7 +308,10 @@ Plan for this when v1
     pyproject.toml (~datasette>=1.0a46~ — the alpha series carries the write
     permissions), locked like the others (~make lock~ now also writes
     ~requirements-gui.txt~; ~pip install 'pkit[gui]'~ or ~pipx inject pkit
-    datasette~ on a pipx install).
+    'datasette>=1.0a46'~ on a pipx install). A bare ~pipx inject pkit
+    datasette~ installs the stable 0.65 release, which has no ~-s~ flag; the
+    gui checks the installed version and says so instead of spawning a child
+    that exits with "No such option '-s'".
   - "Use latest datasette docs new feature to enable write to all tables": the
     1.0 permissions system, through the ~-s~ flag — four grants
     (~permissions.insert-row/.update-row/.delete-row/.execute-write-sql
