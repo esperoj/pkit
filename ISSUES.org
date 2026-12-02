@@ -285,3 +285,12 @@ so remove batch-verify too
     current scripts: batch-run with ~--shard~, the find/verify/batch-run
     combos, the new archive-pack contract). README.org, docs/archive.org,
     docs/meta.org and =test_scripts.py= link to the new home.
+* WAITING Create property tests and property test to do it on scheldule but not on all commit
+Since my code is in early v0. i will wait for v1 to implement this
+* WAITING Record-Playback / Snapshot Testing (VCR Testing)
+Plan for this when v1
+* TODO Add e2e testing.
+is this duplicate the integration tests?
+* TODO Add optional datasette deps to the project.
+ran pkit meta gui to open the database with datasette
+also use latest datasette docs new feature to enable write to all tables 
