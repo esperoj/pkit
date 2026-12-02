@@ -21,12 +21,14 @@ lock: venv ## Re-resolve dependencies; rewrite requirements*.txt (keeps current 
 	$(PIP) install -q pip-tools
 	$(COMPILE) -o requirements.txt pyproject.toml
 	$(COMPILE) --extra dev -c requirements.txt -o requirements-dev.txt pyproject.toml
+	$(COMPILE) --extra gui -c requirements.txt -o requirements-gui.txt pyproject.toml
 
 .PHONY: upgrade
 upgrade: venv ## Re-resolve all dependencies to their latest versions.
 	$(PIP) install -q pip-tools
 	$(COMPILE) --upgrade -o requirements.txt pyproject.toml
 	$(COMPILE) --upgrade --extra dev -c requirements.txt -o requirements-dev.txt pyproject.toml
+	$(COMPILE) --upgrade --extra gui -c requirements.txt -o requirements-gui.txt pyproject.toml
 
 .PHONY: dev
 dev: venv ## Install locked dev dependencies and pkit (editable) into the venv.

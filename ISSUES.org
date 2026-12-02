@@ -289,8 +289,41 @@ so remove batch-verify too
 Since my code is in early v0. i will wait for v1 to implement this
 * WAITING Record-Playback / Snapshot Testing (VCR Testing)
 Plan for this when v1
-* TODO Add e2e testing.
-is this duplicate the integration tests?
-* TODO Add optional datasette deps to the project.
-ran pkit meta gui to open the database with datasette
-also use latest datasette docs new feature to enable write to all tables 
+* DONE Add e2e testing.
+  - Answer to "is this duplicate the integration tests?": not a duplicate — a different
+    seam. The integration suite drives ~main()~ in-process (~run_cli~ + ~capsys~),
+    so it can never see the process boundary: ~sys.argv~ as a real interpreter parses
+    it, exit codes as a shell collects them, stdout piped between processes, stdin
+    through a real pipe, and the three entry points (BusyBox subcommand,
+    ~pkit-<tool>~ module) staying in lockstep. ~tests/e2e/test_cli_e2e.py~ is
+    exactly that layer, thin on purpose (11 journeys: dispatcher usage/version,
+    per-tool help/version, the entry-point lockstep, add -> find -> verify, the
+    documented ~find | batch-run -- 'pkit archive verify {}'~ sweep with its
+    resume rerun, a meta load/find/dump round trip, and wayback save reading
+    stdin over a real pipe against a local HTTP server). Deep behavior stays
+    in ~tests/integration~; e2e owns only the process contract.
+* DONE Add optional datasette deps to the project.
+  - ~pkit meta gui [--host H] [--port P]~ serves the record database in Datasette
+    until Ctrl-C (exit 130, or datasette's own exit code). ~gui~ extra in
+    pyproject.toml (~datasette>=1.0a46~ — the alpha series carries the write
+    permissions), locked like the others (~make lock~ now also writes
+    ~requirements-gui.txt~; ~pip install 'pkit[gui]'~ or ~pipx inject pkit
+    datasette~ on a pipx install).
+  - "Use latest datasette docs new feature to enable write to all tables": the
+    1.0 permissions system, through the ~-s~ flag — four grants
+    (~permissions.insert-row/.update-row/.delete-row/.execute-write-sql
+    .unauthenticated true~) hand the row-level write tools and the write-SQL
+    page to the local browser (the server binds 127.0.0.1, so the
+    unauthenticated actor is the owner at the terminal). Schema actions
+    (~create-table~, ~alter-table~, ~drop-table~) are deliberately NOT granted:
+    the schema belongs to pkit's migrations, and a GUI that can drift it
+    would break ~pkit meta load~ for everyone. The database is created and
+    migrated first (exactly like ~load~), so the GUI always serves the current
+    schema; run ~pkit meta dump~ after a fixing session to sync the JSON repo.
+  - ~pkit/meta/gui.py~ shells out to ~sys.executable -m datasette~ (venv-proof,
+    no PATH dependency), checks availability with ~find_spec~ — a missing
+    datasette is a usage error with the install hint, not a stack trace.
+    datasette is the boundary pkit does not own, so tests fake the spawn the
+    same way the rclone binary is faked; the grants were verified by hand
+    against 1.0a46 (insert 201, update 200, delete 200 through the running
+    server).

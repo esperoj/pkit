@@ -6,6 +6,7 @@ import pytest
 
 from pkit.lib.cli import EXIT_ERROR, EXIT_OK, EXIT_USAGE
 from pkit.meta import config as meta_config
+from pkit.meta import gui
 from pkit.meta.cli import main
 from pkit.meta.db import MetaDB
 from pkit.meta.models import File, Person, Text
@@ -382,4 +383,25 @@ def test_find_empty_result_is_silent(run_cli, db_path):
     code, out, err = run_cli(main, ["find", "text"])
 
     assert code == EXIT_OK, err
+    assert out == ""
+
+
+def test_gui_passes_host_and_port(run_cli, monkeypatch, db_path):
+    """The thin shell: options in, one gui() call out."""
+    calls: dict[str, object] = {}
+    monkeypatch.setattr(gui, "gui", lambda **kwargs: calls.update(kwargs) or 0)
+
+    code, _out, err = run_cli(main, ["gui", "--host", "127.0.0.2", "--port", "9001"])
+
+    assert code == EXIT_OK, err
+    assert calls == {"host": "127.0.0.2", "port": 9001}
+
+
+def test_gui_without_datasette_is_a_usage_error(run_cli, monkeypatch, db_path):
+    monkeypatch.setattr(gui, "find_spec", lambda name: None)
+
+    code, out, err = run_cli(main, ["gui"])
+
+    assert code == EXIT_USAGE
+    assert "pkit[gui]" in err
     assert out == ""

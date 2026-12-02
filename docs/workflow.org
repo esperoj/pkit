@@ -32,6 +32,7 @@ are declared in one place only, and write:
 
 - ~requirements.txt~ — runtime dependencies (currently empty: pkit has none)
 - ~requirements-dev.txt~ — runtime + dev dependencies (a superset)
+- ~requirements-gui.txt~ — the optional ~gui~ extra (datasette for ~pkit meta gui~)
 
 The dev lock is compiled with ~-c requirements.txt~ so shared pins stay
 identical between the two files. Locks are plain version pins — no

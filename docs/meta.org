@@ -11,6 +11,7 @@ pkit meta load [--refresh] [--lang LANG] [SOURCE]    # JSON repo or source URL -
 pkit meta migrate                                   # apply pending migrations; prints each applied name
 pkit meta validate                                   # orphan link rows, duplicate ids/identifiers; silent when clean
 pkit meta find TYPE [--where KEY=VALUE] ...         # list records of one type, filtered; one JSON per line
+pkit meta gui [--host H] [--port P]                # browse and fix it in Datasette, writes on
 #+end_src
 
 ~REPO~ defaults to ~[meta] repo_path~. The database comes from
@@ -21,6 +22,24 @@ each issue to stdout and exits 1 if any were found (0 when clean).
 ~migrate~ prints one newly applied migration name per line and is silent
 when the database is current. ~dump~, ~validate~ and ~find~ open the
 database read-only.
+
+* GUI (datasette, optional)
+
+~pkit meta gui~ opens the database in [[https://datasette.io][datasette]]
+(1.0+, the ~gui~ extra: ~pip install 'pkit[gui]'~, or ~pipx inject pkit
+datasette~ on a pipx install) with every table writable: Datasette 1.0's
+permission system grants the unauthenticated actor — the local browser,
+since the server binds ~127.0.0.1~ — the row-level actions
+(~insert-row~, ~update-row~, ~delete-row~, ~execute-write-sql~) on all of
+them, so the insert/edit/delete tools and write SQL work everywhere.
+Schema actions are deliberately not granted: the schema belongs to pkit's
+migrations, and a GUI that could drift it would break ~pkit meta load~.
+
+The database is created and migrated first, exactly like ~load~, so the GUI
+always serves the current schema; Ctrl-C stops it (exit 130, or datasette's
+own exit code). Writes go straight to the file — run ~pkit meta dump~
+after a fixing session to sync the JSON repo. ~--host~ and ~--port~
+override the bind (defaults ~127.0.0.1~ and ~8001~, datasette's own).
 
 * Languages
 

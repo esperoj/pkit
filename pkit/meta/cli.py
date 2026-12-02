@@ -5,6 +5,7 @@ pkit meta load [--refresh] [--lang LANG] [SOURCE]    # JSON repo or source URL -
 pkit meta migrate                                    # apply pending schema migrations
 pkit meta validate                                   # orphan link rows, duplicate ids/identifiers
 pkit meta find TYPE [--where KEY=VALUE] ...          # list records, one JSON per line
+pkit meta gui [--host H] [--port P]                 # browse (and fix) it in Datasette
 """
 
 import argparse
@@ -21,7 +22,7 @@ from pkit.lib.cli import (
     run_tool,
 )
 from pkit.lib.http import HttpError
-from pkit.meta import dump, load
+from pkit.meta import dump, gui, load
 from pkit.meta.db import MetaDB
 from pkit.meta.models import RECORD_TYPES
 from pkit.version import get_version
@@ -106,6 +107,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print one JSON array instead of one record per line.",
     )
     find_cmd.set_defaults(func=_find)
+
+    gui_cmd = sub.add_parser(
+        "gui",
+        help="Browse the database in Datasette, writes enabled (gui extra; Ctrl-C stops).",
+    )
+    gui_cmd.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    gui_cmd.add_argument("--port", type=int, default=8001, help="Port (default: 8001).")
+    gui_cmd.set_defaults(func=_gui)
     return parser
 
 
@@ -194,6 +203,13 @@ def _find(args: argparse.Namespace) -> int:
         for row in rows:
             print(json.dumps(row, ensure_ascii=False, default=str))
     return EXIT_OK
+
+
+def _gui(args: argparse.Namespace) -> int:
+    try:
+        return gui.gui(host=args.host, port=args.port)
+    except (OSError, ValueError) as exc:
+        return fail(str(exc), exit_code=EXIT_USAGE)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

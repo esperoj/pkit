@@ -289,12 +289,12 @@ class HttpClient(Closeable):
                 if response.status_code >= 400:
                     # Read and close before raising: the exception (and any
                     # chain it travels in) must not pin the socket open.
-                    body = response.text
+                    text = response.text
                     response.close()
                     raise HttpError(
                         f"HTTP {response.status_code}: {url}",
                         status_code=response.status_code,
-                        body=body,
+                        body=text,
                     )
                 return response
             # Intermediate bodies are never read; only the final one is.

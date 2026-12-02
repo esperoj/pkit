@@ -19,6 +19,11 @@ dev = [
     "ty>=0.0.94",
     "ruff>=0.17.3",
 ]
+# The one optional runtime dep: `pkit meta gui` shells out to it, and only
+# that command requires it (the alpha is what carries the write permissions).
+gui = [
+    "datasette>=1.0a46",
+]
 
 [project.scripts]
 pkit = "pkit.cli:main"

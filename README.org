@@ -41,8 +41,8 @@ pkit/
 │   ├── sql.py           # SQL builders: quoting, placeholders, filters, sorts, upserts
 │   └── sqlite.py        # connect, migrations, the Database base class
 ├── meta/
-│   ├── cli.py           # dump / load / migrate / validate / find
-│   ├── config.py, db.py, models.py, serialize.py
+│   ├── cli.py           # dump / load / migrate / validate / find / gui
+│   ├── config.py, db.py, models.py, serialize.py, gui.py
 │   ├── dump.py, load.py, source.py
 │   ├── wikidata/        # extract.py (entity->values), plans.py, client.py
 │   └── migrations/      # one table per .sql file
@@ -90,6 +90,7 @@ personal scale honest.
 | External-tool wrappers        | ~lib/aria2c.py~ and ~lib/rclone.py~ wrap the CLI; ~archive/rclone.py~ only adapts rows/Hashes onto them |
 | Wikidata                       | Stays in ~pkit.meta~: it maps onto record models, so it is not a lib wrapper |
 | URL rewriting                 | Only in ~lib/http.py~ (~url_prefix~, ~host_map~, ~worker_proxy~); SDKs return canonical URLs |
+| Optional dependencies          | ~datasette~ (the ~gui~ extra) is the only one, shells out for ~pkit meta gui~ and never imported elsewhere |
 | Version                       | Lives in ~pyproject.toml~; ~pkit.version.get_version()~ reads the installed metadata |
 | Version bumps                 | Via ~make bump VERSION=x.y.z~ / ~make release VERSION=x.y.z~; never by hand |
 
@@ -139,18 +140,22 @@ non-obvious abbreviations, cute names, generic names (~manager~, ~handler~).
 
 * 5. Dependencies
 
-stdlib first; pkit has zero runtime dependencies. A dependency is accepted
-only if it removes significant code *and* is stable. Packaging stays in the
-pip family: ~venv~ + ~pip~ + ~pip-tools~ + ~pipx~ (see
-[[file:docs/workflow.org][docs/workflow.org]]).
+stdlib first; pkit has zero required runtime dependencies. The one optional
+extra is ~gui~ — ~datasette~ for ~pkit meta gui~, never imported outside
+that command. A dependency is accepted only if it removes significant code
+*and* is stable. Packaging stays in the pip family: ~venv~ + ~pip~ +
+~pip-tools~ + ~pipx~ (see [[file:docs/workflow.org][docs/workflow.org]]).
 
 * 6. Testing
 
 pytest (parallel by default through ~pytest-xdist~: ~make test~ runs
 ~-n auto~, ~PYARGS="-n0"~ goes serial), fakes only at boundaries pkit does not
 own: the network transport (~FakeHttpClient~ in ~tests/conftest.py~), the
-aria2c and rclone binaries, remote backends. sqlite and the filesystem are
-always real. CLI tests call ~main([...])~ directly via the ~run_cli~ fixture.
+aria2c and rclone binaries, remote backends, the datasette spawn. sqlite and
+the filesystem are always real. CLI tests call ~main([...])~ directly via the
+~run_cli~ fixture; ~tests/integration~ runs the full flows in-process;
+~tests/e2e~ runs the shipped entry points as real processes (argv, pipes,
+exit codes, the ~find | batch-run~ sweep).
 
 A few meaningful tests > many brittle tests. Tests serve as executable
 documentation of the contract.
