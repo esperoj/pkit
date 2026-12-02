@@ -41,7 +41,7 @@ pytest-xdist==3.8.0
     # via pkit (pyproject.toml)
 ruff==0.17.5
     # via pkit (pyproject.toml)
-ty==0.0.105
+ty==0.0.113
     # via pkit (pyproject.toml)
 wheel==0.48.0
     # via pip-tools
