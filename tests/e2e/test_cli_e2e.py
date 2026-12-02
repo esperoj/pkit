@@ -6,13 +6,12 @@ other: ~sys.argv~ as a real interpreter parses it, exit codes as a shell
 collects them, stdout piped between processes, stdin read through a real pipe,
 and the three documented entry points (BusyBox subcommand, ~pkit-<tool>~
 module, ~python -m pkit.<tool>~) staying in lockstep. Everything under the
-processes is real: sqlite, the CAS, the filesystem, GNU parallel, a local
-HTTP server. Nothing is imported in-process here; that depth stays in
+processes is real: sqlite, the CAS, the filesystem, a local HTTP server.
+Nothing is imported in-process here; that depth stays in
 ~tests/integration~.
 """
 
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -22,11 +21,6 @@ import pytest
 from pkit.wayback.client import BASE_URL, DEFAULT_HOST
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SCRIPTS = REPO_ROOT / "scripts"
-BASH = shutil.which("bash") or "/bin/bash"
-needs_parallel = pytest.mark.skipif(
-    shutil.which("parallel") is None, reason="GNU parallel not installed"
-)
 WB = f"/https://{DEFAULT_HOST}"  # request path the local server sees behind --url-prefix
 
 
@@ -129,47 +123,6 @@ def test_archive_lifecycle_as_processes(repo, db_path):
     ):
         assert verified.returncode == 0, verified.stderr
         assert "local\tok" in verified.stdout
-
-
-@needs_parallel
-def test_find_pipes_into_batch_run_verify(repo, db_path, tmp_path):
-    """The documented sweep: find's stdout is batch-run's stdin; each id is
-    verified in its own process; the joblog makes the rerun resume."""
-    tree = repo / "manga"
-    run_pkit("archive", "add", str(tree))
-
-    found = run_pkit("archive", "find", str(tree))
-    assert found.returncode == 0
-    assert found.stdout.strip().startswith("sha256:")
-
-    def sweep() -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
-                BASH,
-                str(SCRIPTS / "batch-run"),
-                "--jobs",
-                "1",
-                "--log",
-                str(tmp_path / "sweep.tsv"),
-                "--",
-                f"{sys.executable} -m pkit archive verify {{}}",
-            ],
-            input=found.stdout,
-            capture_output=True,
-            text=True,
-            cwd=repo,  # the sweep stands in the tree; parallel's children inherit it
-            timeout=120,
-            check=False,
-        )
-
-    first = sweep()
-    assert first.returncode == 0, first.stderr
-    assert "1 items: 1 ok, 0 failed" in first.stderr
-    assert "local\tok" in first.stdout
-
-    rerun = sweep()  # the joblog remembers: the succeeded job never runs again
-    assert rerun.returncode == 0, rerun.stderr
-    assert "1 items: 0 ok, 0 failed, 1 skipped (already done)" in rerun.stderr
 
 
 def test_meta_round_trip_as_processes(db_path, tmp_path):

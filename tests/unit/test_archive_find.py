@@ -3,7 +3,8 @@
 find is the light wrapper over the records database: verify's path
 resolution (tree, file, CAS path, id), location and capture-age filters,
 and db.find()'s sort/limit/offset vocabulary. The verify-wayback re-check it
-replaced is now find piped into verify through batch-run (docs/archive.org).
+replaced is now find piped into verify through the system batch engine
+(docs/archive.org).
 """
 
 import json

@@ -41,10 +41,10 @@ steps:
       - export APT_CACHE="$CI_WORKSPACE/.cache/apt"
       - mkdir -p "$APT_CACHE/partial"
       - apt-get -o Dir::Cache::archives="$APT_CACHE" update -qq
-      # make: the check targets; git: the tests; parallel, zip, unzip,
-      # age: the scripts the suite exercises for real.
+      # make: the check targets; git: the tests; zip, unzip, age: the
+      # archive-pack script the suite exercises for real.
       - >-
         apt-get -o Dir::Cache::archives="$APT_CACHE" install -y -qq
-        --no-install-recommends make git parallel zip unzip age
+        --no-install-recommends make git zip unzip age
       - make dev
       - make check

@@ -1,98 +1,15 @@
 #+title: pkit workflow scripts
 
-Project-level helpers and workflow scripts that is personalized to my needs.
+Project-level helpers that are specific to pkit and its archive artifacts.
+General workflow tools live in the system repo's ~bin~ module instead —
+~batch-run~ moved there because every project needs the same loop, not
+just pkit. One install (~make base~) puts it on ~PATH~ everywhere.
 
 * Scripts
 
 | Script          | Purpose                                                          |
 |-----------------+------------------------------------------------------------------|
-| ~batch-run~     | Run one command per stdin item through GNU parallel, resumable, shardable |
 | ~archive-pack~  | Normalize a file or folder into artifact(s): zip, age, chunks    |
-
-** batch-run — the batch engine
-
-#+begin_src sh
-producer | batch-run [OPTIONS] -- COMMAND...
-#+end_src
-
-Runs COMMAND once per stdin item through GNU ~parallel~, recording every
-job in a persistent joblog. Items are NUL-separated when the stream
-carries NUL bytes (~find -print0~) or one per line. The command may use
-parallel's replacement strings: ~{}~ (item), ~{/}~ (basename), ~{//}~
-(dirname), ~{.}~, ~{/.}~.
-
-Options: ~--log FILE~ (default: ~logs/batch-<hash>.tsv~, derived from the
-command words — same command, same log), ~--jobs N~ (default 4),
-~--delay SECS~, ~--shard N[/M]~, ~--fresh~ (discard the joblog, start
-over), ~-h~.
-
-#+begin_src sh
-find manga/ -name '*.cbz' -print0 |
-  batch-run --log logs/fix-2026-10.tsv -- 'pkit archive fix {//}'
-#+end_src
-
-Output is tagged per job and printed live; a summary goes to stderr.
-Exit status: 0 when every job of this run succeeded, 1 when any failed,
-2 for usage errors.
-
-Without ~--log~, batch-run derives one: ~logs/batch-<16 hex>.tsv~, the hash
-of the command words. Same command, same log — a rerun resumes where the
-last one stopped and retries its failures; a different command gets its
-own log and never collides. Copy/upload batches work directly on top:
-
-#+begin_src sh
-# a month of captures to an rclone remote (ia:, s3:, gdrive: ...)
-find 2026-10/ -type f -print0 |
-  batch-run -- 'rclone copyto {} ia:me/2026-10/{/}'
-
-# each file into the Wayback Machine (pkit stages and captures per file)
-find books/ -type l -print0 |
-  batch-run --delay 5 -- 'pkit archive copy {} wayback:'
-#+end_src
-
-Pass ~--log~ explicitly when a batch needs a time-scoped name
-(~logs/copy-2026-10.tsv~), when two commands share one item set, or when
-running the same command from several directories (each derives its own
-~./logs~). Run one batch at a time per command: the default log is a
-resume record, not a lock.
-
-** Sharding — a slice a day
-
-~--shard N[/M]~ runs only every M-th item, chosen by ~cksum(item) % M~:
-the same item lands in the same shard on every run, whatever the order,
-and the M shards of a stream cover it exactly once. A bare N means N/31 —
-one daily slice of a monthly cycle:
-
-#+begin_src sh
-# verify 1/31 of the archive every day, gentle with the Wayback rate limit
-pkit archive find ~/manga | batch-run --shard "$(date +%-d)" --delay 5 \
-  --log logs/verify-$(date +%Y-%m).tsv -- 'pkit archive verify {}'
-#+end_src
-
-Shards of one command share its default log: each shard only ever
-submits its own items, and jobs finished by other shards are simply
-never re-run.
-
-** find + batch-run — the composable workflow
-
-~pkit archive find~ selects record ids (~--location~, ~--days~, ~--sort~,
-~--limit~; or a tree's ids), ~pkit archive verify~ checks one id or tree,
-and ~batch-run~ provides the resumable parallel loop. Combined:
-
-#+begin_src sh
-# every record with a wayback capture older than 32 days: re-verify it
-pkit archive find --location wayback: --days 32 |
-  batch-run --delay 5 -- 'pkit archive verify {} wayback:'
-
-# only what some remote holds
-pkit archive find --location ia: | batch-run -- 'pkit archive verify {}'
-
-# the newest 20 records
-pkit archive find --sort -updated_at --limit 20 | batch-run -- 'pkit archive verify {}'
-#+end_src
-
-No hardcoded verify workflows: a sweep is find's filters plus batch-run's
-~--shard~/~--delay~, tuned per month.
 
 ** archive-pack
 
@@ -128,45 +45,23 @@ of it instead. Options: ~-o FILE~ (artifact name; an explicit ~-o~ with
 nothing to create is an error), ~-s~ / ~-S~, ~-l 0..9~ (default 9),
 ~-V~ skip the checks, ~-h~.
 
-** Job-log lifecycle
+* General workflow tools
 
-One joblog per batch — at an explicit path, or the command-derived default —
-that is the whole system:
-
-- *Resume*: re-running the same command with the same ~--log~ skips items
-  that succeeded and retries the failed ones (parallel's
-  ~--resume-failed~). An interrupted batch (Ctrl-C, crash, reboot)
-  resumes the same way: completed jobs are already in the log and are
-  skipped.
-- *Retry*: nothing extra to do — failures are simply re-run on the next
-  invocation. The summary names every failed job.
-- *Archive or clean up*: only after a run reports ~0 failed~:
-
-#+begin_src sh
-mkdir -p logs/done
-mv logs/copy-2026-10.tsv logs/done/     # the batch is finished; start November fresh
-#+end_src
-
-Deleting a log with unfinished work re-runs those items — never destroys
-data, only time.
-
-- *Watch progress*: job output streams by live; ~tail -f LOG~ shows the
-  raw joblog (tab-separated: seq, host, start, runtime, exitval, ...).
-
-The log keys on the items, not the command: the default log name is the
-hash of the command words, so the mapping happens by itself; a log keyed
-differently (an explicit ~--log~ shared by several commands) wants a
-~--fresh~ when the command changes.
+~batch-run~ — the resumable, shardable batch engine behind the archive
+sweeps in [[file:archive.org][docs/archive.org]] — now lives in the system repo's
+~modules/bin~ module and is stowed to =~/.local/bin~ by ~make base~.
+Its joblog, retry, resume and sharding contract is documented in the
+system README.
 
 * External tools
 
 | Tool            | Used by                     | Required                |
 |-----------------+-----------------------------+-------------------------|
-| ~parallel~      | ~batch-run~                 | always (with perl)      |
 | ~zip~, ~unzip~  | ~archive-pack~              | always / when verifying |
 | ~age~           | ~archive-pack~              | only with ~-r~ / ~-p~   |
 | ~split~, ~stat~ | ~archive-pack~              | only with a chunk size  |
-| ~pkit~          | the verify workflows above  | on ~PATH~ (~make install~) |
+| ~pkit~          | the archive sweeps          | on ~PATH~ (~make install~) |
 
-GNU ~coreutils~ / ~parallel~ are assumed (Termux and Linux ship them; on
-macOS install ~coreutils~ / ~parallel~).
+GNU ~coreutils~ is assumed (Termux and Linux ship it; on macOS install
+~coreutils~). ~batch-run~ additionally needs GNU ~parallel~, which the
+system's ~base~ profile installs.

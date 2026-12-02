@@ -1,18 +1,16 @@
 """Smoke tests for the scripts/ helpers.
 
 Cover shell syntax, argument validation, clean fallbacks when optional
-binaries (age, parallel) are missing, archive-pack's contract, and
-batch-run's joblog/resume/retry/shard contract over GNU parallel.
+binaries (age, zip) are missing, and archive-pack's contract. The general
+batch engine lives in the system repo's bin module now.
 Interactive flows: see docs/scripts.org.
 """
 
 import os
 import random
 import shutil
-import signal
 import stat
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -21,7 +19,7 @@ from pkit.lib import shell
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 BASH = shutil.which("bash") or "/bin/bash"
-ALL_SCRIPTS = ("archive-pack", "batch-run")
+ALL_SCRIPTS = ("archive-pack",)
 needs_zip = pytest.mark.skipif(
     shutil.which("zip") is None or shutil.which("unzip") is None,
     reason="zip / unzip not installed",
@@ -29,9 +27,6 @@ needs_zip = pytest.mark.skipif(
 needs_age = pytest.mark.skipif(
     shutil.which("age") is None or shutil.which("age-keygen") is None,
     reason="age / age-keygen not installed",
-)
-needs_parallel = pytest.mark.skipif(
-    shutil.which("parallel") is None, reason="GNU parallel not installed"
 )
 # A whole second: zip stores mtimes in the DOS time field (with a UT
 # extra), which carries whole seconds, not nanoseconds.
@@ -594,284 +589,3 @@ class TestArchivePackEncryption:
             "book/words.txt",
         ]
         assert (dest / "book" / "random.bin").read_bytes() == (source / "random.bin").read_bytes()
-
-
-class _Batch:
-    """Shared driver for the batch-run tests (no test methods)."""
-
-    def run(self, *args, items=None, cwd=None):
-        """One batch-run call. items may be bytes (NUL-separated) or text."""
-        binary = isinstance(items, bytes)
-        result = subprocess.run(
-            [BASH, str(SCRIPTS / "batch-run"), *args],
-            input=items,
-            capture_output=True,
-            text=not binary,
-            check=False,
-            cwd=None if cwd is None else str(cwd),
-        )
-        if binary:
-            result.stdout, result.stderr = result.stdout.decode(), result.stderr.decode()
-        return result
-
-    def joblog_rows(self, log: Path):
-        return [
-            line.split("\t") for line in log.read_text().splitlines() if line and line[0].isdigit()
-        ]
-
-
-@needs_parallel
-class TestBatchRun(_Batch):
-    """The engine: joblog, resume-without-repeat, retry, safe filenames."""
-
-    def test_runs_every_item_and_records_the_joblog(self, tmp_path):
-        log = tmp_path / "batch.tsv"
-        result = self.run("--log", str(log), "--", "echo", "hi-{}", items="a\nb\nc\n")
-
-        assert result.returncode == 0, result.stderr
-        assert "3 ok, 0 failed, 0 skipped" in result.stderr
-        assert len(self.joblog_rows(log)) == 3
-
-    def test_failed_jobs_exit_one_and_are_listed(self, tmp_path):
-        log = tmp_path / "batch.tsv"
-        result = self.run(
-            "--log", str(log), "--", "case {} in b) exit 3;; esac; echo ok-{}", items="a\nb\n"
-        )
-
-        assert result.returncode == 1
-        assert "1 ok, 1 failed" in result.stderr
-        assert "failed jobs" in result.stderr
-        assert "case b in" in result.stderr
-
-    def test_resume_skips_succeeded_and_retries_failed(self, tmp_path):
-        log = tmp_path / "batch.tsv"
-        fail = "case {} in b) exit 3;; esac; echo ok-{}"
-        first = self.run("--log", str(log), "--", fail, items="a\nb\n")
-        assert first.returncode == 1
-
-        fixed = "echo ok-{}"
-        second = self.run("--log", str(log), "--", fixed, items="a\nb\n")
-
-        assert second.returncode == 0, second.stderr
-        assert "1 ok, 0 failed, 1 skipped" in second.stderr
-        assert len(self.joblog_rows(log)) == 3  # two + the retried failure
-
-    def test_fresh_discards_the_joblog(self, tmp_path):
-        log = tmp_path / "batch.tsv"
-        self.run("--log", str(log), "--", "echo one-{}", items="x\n")
-        result = self.run("--log", str(log), "--fresh", "--", "echo two-{}", items="x\n")
-
-        assert result.returncode == 0
-        assert "1 ok, 0 failed, 0 skipped" in result.stderr
-        assert "two-x" in result.stdout
-
-    def test_nul_separated_items_with_spaces_quotes_and_newlines(self, tmp_path):
-        log = tmp_path / "batch.tsv"
-        items = b"plain\0with space\0with'quote\0with\"dq\0" + b"new\nline\0"
-        first = self.run("--log", str(log), "--", "echo got-{}", items=items)
-
-        assert first.returncode == 0, first.stderr
-        assert "5 ok, 0 failed" in first.stderr
-        # the resume path must recognize them too, not re-run
-        second = self.run("--log", str(log), "--", "echo got-{}", items=items)
-        assert "0 ok, 0 failed, 5 skipped" in second.stderr
-
-    def test_empty_stdin_is_a_clean_no_op(self, tmp_path):
-        result = self.run("--log", str(tmp_path / "batch.tsv"), "--", "echo", "x-{}", items="")
-
-        assert result.returncode == 0
-        assert "0 items" in result.stderr
-
-    def test_missing_command_is_a_usage_error(self, tmp_path):
-        assert self.run("--log", str(tmp_path / "b.tsv")).returncode == 2
-
-    def test_default_log_derives_from_the_command(self, tmp_path):
-        """No --log: logs/batch-<hash>.tsv, same command => same file."""
-        self.run("--", "echo", "got-{}", cwd=tmp_path, items="a\nb\n")
-        logs = list((tmp_path / "logs").glob("batch-*.tsv"))
-        assert len(logs) == 1
-        assert logs[0].is_file()
-        assert len(self.joblog_rows(logs[0])) == 2
-
-    def test_default_log_resumes_the_same_command(self, tmp_path):
-        self.run("--", "echo", "got-{}", cwd=tmp_path, items="a\nb\n")
-        second = self.run("--", "echo", "got-{}", cwd=tmp_path, items="a\nb\n")
-
-        assert second.returncode == 0, second.stderr
-        assert "0 ok, 0 failed, 2 skipped" in second.stderr
-
-    def test_default_log_separates_different_commands(self, tmp_path):
-        self.run("--", "echo", "one-{}", cwd=tmp_path, items="a\n")
-        self.run("--", "echo", "two-{}", cwd=tmp_path, items="a\n")
-
-        assert len(list((tmp_path / "logs").glob("batch-*.tsv"))) == 2
-
-    def test_unknown_option_fails_cleanly(self):
-        result = self.run("--bogus", "--", "echo", "{}")
-        assert result.returncode == 2
-        assert "unknown option" in result.stderr
-
-    def test_bad_jobs_or_delay_value_fails_cleanly(self):
-        for bad in (["--jobs", "0"], ["--jobs", "x"], ["--delay", "-1"], ["--delay", "soon"]):
-            result = self.run("--log", "x.tsv", *bad, "--", "echo", "{}")
-            assert result.returncode == 2, bad
-
-    def test_missing_parallel_fails_cleanly(self, tmp_path):
-        result = run_script(
-            "batch-run",
-            "--log",
-            str(tmp_path / "b.tsv"),
-            "--",
-            "echo",
-            "{}",
-            path=restricted_path(tmp_path),
-        )
-        assert result.returncode == 2
-        assert "missing required tool: GNU parallel" in result.stderr
-
-    def test_interrupted_batch_resumes_without_repeating(self, tmp_path):
-        log = tmp_path / "batch.tsv"
-        items = "\n".join(str(i) for i in range(1, 13)) + "\n"
-        # Two jobs finish immediately; the rest block, so the interrupt always
-        # lands after some work but before the batch can drain, even on a
-        # loaded CI machine (a fixed sleep here was flaky under xdist).
-        command = "case {} in 1|2) sleep 0.1;; *) sleep 30;; esac; echo done-{}"
-
-        proc = subprocess.Popen(
-            [
-                BASH,
-                str(SCRIPTS / "batch-run"),
-                "--log",
-                str(log),
-                "--jobs",
-                "2",
-                "--",
-                command,
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            start_new_session=True,  # own process group, so the whole batch is signaled
-        )
-        assert proc.stdin is not None
-        proc.stdin.write(items)
-        proc.stdin.close()
-
-        def rows():
-            return self.joblog_rows(log) if log.is_file() else []
-
-        deadline = time.monotonic() + 15
-        while len(rows()) < 2 and proc.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert len(rows()) >= 2
-
-        os.killpg(proc.pid, signal.SIGINT)
-        proc.wait(timeout=10)
-        done_before = len(rows())
-        assert 0 < done_before < 12
-
-        resumed = subprocess.run(
-            [
-                BASH,
-                str(SCRIPTS / "batch-run"),
-                "--log",
-                str(log),
-                "--jobs",
-                "6",
-                "--",
-                "sleep 0.4; echo done-{}",
-            ],
-            input=items,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-        assert resumed.returncode == 0, resumed.stderr
-        ok = sum(1 for row in self.joblog_rows(log) if row[6] == "0")
-        assert ok == 12
-
-
-@needs_parallel
-class TestBatchRunShard(_Batch):
-    """--shard N[/M]: cksum-stable subsets that partition the stream."""
-
-    ITEMS = tuple(f"item-{i:02d}" for i in range(24))
-
-    @property
-    def stream(self):
-        return "\n".join(self.ITEMS) + "\n"
-
-    def shard_run(self, shard, log, items=None):
-        """The class's standard batch: echo got-{} over the items, sharded."""
-        return self.run(
-            "--shard",
-            str(shard),
-            "--log",
-            str(log),
-            "--",
-            "echo",
-            "got-{}",
-            items=self.stream if items is None else items,
-        )
-
-    def outputs(self, result):
-        # parallel --tag prefixes each line with the item and a tab
-        return {line.partition("\t")[2] for line in result.stdout.splitlines()}
-
-    def test_shards_partition_the_stream_exactly_once(self, tmp_path):
-        seen = set()
-        for n in (1, 2, 3):
-            result = self.shard_run(f"{n}/3", tmp_path / f"s{n}.tsv")
-            assert result.returncode == 0, result.stderr
-            shard = self.outputs(result)
-            assert not shard & seen, "a shard repeated another shard's item"
-            seen |= shard
-        assert seen == {f"got-{item}" for item in self.ITEMS}
-
-    def test_shard_is_stable_across_runs_and_orders(self, tmp_path):
-        shuffled = list(self.ITEMS)
-        random.Random(7).shuffle(shuffled)
-        first = self.shard_run("1/4", tmp_path / "a.tsv")
-        second = self.shard_run("1/4", tmp_path / "b.tsv", "\n".join(shuffled) + "\n")
-        assert self.outputs(first) == self.outputs(second)
-
-    def test_bare_shard_number_means_a_day_of_31(self, tmp_path):
-        a = self.shard_run(5, tmp_path / "a.tsv")
-        b = self.shard_run("5/31", tmp_path / "b.tsv")
-        assert a.returncode == 0 and b.returncode == 0
-        assert self.outputs(a) == self.outputs(b)
-
-    def test_shard_works_with_nul_separated_items(self, tmp_path):
-        seen = set()
-        for n in (1, 2):
-            result = self.shard_run(f"{n}/2", tmp_path / f"n{n}.tsv", "\0".join(self.ITEMS) + "\0")
-            assert result.returncode == 0, result.stderr
-            seen |= self.outputs(result)
-        assert seen == {f"got-{item}" for item in self.ITEMS}
-
-    def test_shard_resumes_its_own_items(self, tmp_path):
-        log = tmp_path / "s.tsv"
-        first = self.shard_run("1/2", log)
-        second = self.shard_run("1/2", log)
-        assert first.returncode == 0 and second.returncode == 0, second.stderr
-        assert not self.outputs(second)  # every item of the shard already ran
-        skipped = int(second.stderr.split(" skipped")[0].rsplit(", ", 1)[-1])
-        assert skipped == len(self.joblog_rows(log))
-
-    @pytest.mark.parametrize("shard", ["5/3", "abc", "0/4", "1/0", "/4", "", "3/"])
-    def test_invalid_shard_fails_cleanly(self, tmp_path, shard):
-        result = self.shard_run(shard, tmp_path / "v.tsv", "x\n")
-        assert result.returncode == 2, shard
-        assert "invalid shard" in result.stderr
-
-    def test_shard_without_value_fails_cleanly(self):
-        result = self.run("--shard", "--", "echo", "{}")
-        assert result.returncode == 2
-        assert "needs a value" in result.stderr
-
-    def test_shard_of_empty_stdin_is_a_clean_no_op(self, tmp_path):
-        result = self.shard_run("1/2", tmp_path / "v.tsv", "")
-        assert result.returncode == 0
-        assert "0 items" in result.stderr

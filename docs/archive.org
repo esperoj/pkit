@@ -171,7 +171,9 @@ pkit archive find ~/manga |                           # a tree's content
 #+end_src
 
 That is the whole sweep system: ~find~ selects, ~verify~ checks, and
-~batch-run~ loops, resumes and shards (see [[file:scripts.org][docs/scripts.org]]).
+~batch-run~ loops, resumes and shards. ~batch-run~ is the system repo's
+batch engine, stowed to =~/.local/bin~ by ~make base~ — its joblog and
+sharding contract is documented in the system README, not here.
 
 Wayback captures are registered unverified because CDX indexing lags. The
 monthly rhythm:

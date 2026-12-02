@@ -25,6 +25,11 @@ diagnostic to stderr, exit non-zero.
 *Longevity.* Stable Python features, mature libraries, obvious boundaries,
 easy deletion. Avoid: trendy deps, over-clever typing, internal DSLs.
 
+*Scope discipline.* A helper that generalizes beyond pkit belongs to the
+system layer, not this project. ~batch-run~ graduated to ~system~'s ~bin~
+module for exactly that reason; pkit keeps only the scripts that know its
+own archive artifacts.
+
 * 2. Architecture
 
 #+begin_src text
@@ -55,7 +60,7 @@ pkit/
 
 docs/                    # practical guides: meta, archive, wayback, workflow, scripts
 scripts/                 # project workflow helpers, outside the package
-└── archive-pack, batch-run
+└── archive-pack
 #+end_src
 
 Every tool has three entry points (console script ~pkit-<tool>~, BusyBox
@@ -155,7 +160,7 @@ aria2c and rclone binaries, remote backends, the datasette spawn. sqlite and
 the filesystem are always real. CLI tests call ~main([...])~ directly via the
 ~run_cli~ fixture; ~tests/integration~ runs the full flows in-process;
 ~tests/e2e~ runs the shipped entry points as real processes (argv, pipes,
-exit codes, the ~find | batch-run~ sweep).
+exit codes, the process boundary).
 
 A few meaningful tests > many brittle tests. Tests serve as executable
 documentation of the contract.
