@@ -17,7 +17,7 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-xdist>=3.8.0",
     "ty>=0.0.94",
-    "ruff>=0.17.3",
+    "ruff>=0.17.6",
 ]
 # The one optional runtime dep: `pkit meta gui` shells out to it, and only
 # that command requires it (the alpha is what carries the write permissions).

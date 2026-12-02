@@ -39,7 +39,7 @@ pytest-cov==7.1.0
     # via pkit (pyproject.toml)
 pytest-xdist==3.8.0
     # via pkit (pyproject.toml)
-ruff==0.17.5
+ruff==0.17.6
     # via pkit (pyproject.toml)
 ty==0.0.105
     # via pkit (pyproject.toml)
