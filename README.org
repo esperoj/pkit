@@ -150,6 +150,9 @@ extra is ~gui~ — ~datasette~ for ~pkit meta gui~, never imported outside
 that command. A dependency is accepted only if it removes significant code
 *and* is stable. Packaging stays in the pip family: ~venv~ + ~pip~ +
 ~pip-tools~ + ~pipx~ (see [[file:docs/workflow.org][docs/workflow.org]]).
+The extra installs from its own committed lock (~make install EXTRA=gui~);
+on Termux, installs take prebuilt Android wheels from the Termux index —
+same lock files either way.
 
 * 6. Testing
 
