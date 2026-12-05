@@ -371,8 +371,16 @@ def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     and WaybackClient read them on creation now. aria2c is likewise pinned
     off: a locally installed binary must not flip download tests onto the
     aria2c path (tests that want it enable it explicitly).
+
+    COLUMNS is pinned for the same reason: argparse wraps --help text to the
+    terminal width (shutil.get_terminal_size()), and in a narrow interactive
+    terminal textwrap breaks long tokens such as PKIT_WAYBACK_WORKER_PROXY
+    across lines, failing substring assertions that pass at the usual width.
+    "80" is argparse's own non-tty fallback, so tests assert against exactly
+    what a piped run shows; subprocess tests inherit it via os.environ.
     """
     monkeypatch.setenv("PKIT_CONFIG", str(tmp_path / "isolated-config.toml"))
+    monkeypatch.setenv("COLUMNS", "80")
     for key in (
         "PKIT_HTTP_WORKER_PROXY",
         "PKIT_HTTP_DOWNLOADER",
