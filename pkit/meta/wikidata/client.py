@@ -7,19 +7,17 @@ from urllib.parse import parse_qs, urlparse
 
 from pkit.lib import Closeable
 from pkit.lib.http import HttpClient
-from pkit.meta.models import Person, Record
-from pkit.meta.source import Plan, select_plan
+from pkit.meta import config as meta_config
+from pkit.meta.models import Record
+from pkit.meta.source import Prepared, select_plan
 from pkit.meta.wikidata.extract import (
-    LANG_QIDS,
-    PRIMARY_LANGS,
     EntityView,
     entity_lang_code,
     extract_item_ids,
-    monolingual_map,
-    normalize_lang,
     text_map,
 )
-from pkit.meta.wikidata.plans import PLANS
+from pkit.meta.wikidata.language import LANG_QIDS, choose_lang, detect_orig_lang
+from pkit.meta.wikidata.plans import PLANS, WikidataPlan
 from pkit.version import get_version
 
 __all__ = ["API_URL", "WikidataSource"]
@@ -53,24 +51,36 @@ class WikidataSource(Closeable):
     """Fetch Wikidata items via wbgetentities and batch-resolve referenced labels."""
 
     name: str = "wikidata"
-    plans: Sequence[Plan] = PLANS
+    plans: Sequence[WikidataPlan] = PLANS
 
-    def __init__(self, *, http: HttpClient | None = None, timeout: float | None = 30.0) -> None:
+    def __init__(
+        self,
+        *,
+        http: HttpClient | None = None,
+        timeout: float | None = 30.0,
+        worker_proxy: str | None = None,
+    ) -> None:
         self._http = http
         self._owns_http = http is None
         self._timeout = timeout
+        self._worker_proxy = worker_proxy
         self._entities: dict[str, dict[str, Any]] = {}
         self._labels: dict[str, dict[str, str]] = {}
         self._lang_codes: dict[str, str] = {}
 
     def _client(self) -> HttpClient:
         if self._http is None:
+            proxy = self._worker_proxy
+            if proxy is None:
+                # Empty/unset [meta] worker_proxy inherits [http] through None.
+                proxy = meta_config.load().worker_proxy or None
             self._http = HttpClient(
                 timeout=self._timeout,
                 headers={
                     "Accept": "application/json",
                     "User-Agent": f"pkit/{get_version()} (https://github.com/esperoj/pkit)",
                 },
+                worker_proxy=proxy,
             )
         return self._http
 
@@ -128,7 +138,7 @@ class WikidataSource(Closeable):
         return entity
 
     def _warm_labels(self, qids: Sequence[str]) -> None:
-        needed = [qid for qid in qids if qid not in self._labels]
+        needed = list(dict.fromkeys(qid for qid in qids if qid not in self._labels))
         if not needed:
             return
         entities = self._wbgetentities(needed, props="labels")
@@ -156,48 +166,29 @@ class WikidataSource(Closeable):
                 codes.append(code)
         return codes
 
-    def _detect_orig_lang(self, entity: dict[str, Any], *, is_person: bool) -> str:
-        prop = "P103" if is_person else "P407"
-        qids = extract_item_ids(entity, prop)
-        if qids:
-            codes = self._resolve_lang_codes(qids)
-            return codes[0] if len(codes) == 1 else ""
-        text_prop = "P1559" if is_person else "P1476"
-        monolingual = monolingual_map(entity, text_prop)
-        codes = list(
-            dict.fromkeys(normalize_lang(tag) for tag in monolingual if normalize_lang(tag))
-        )
-        return codes[0] if len(codes) == 1 else ""
-
     def fetch(
         self,
         key: str,
         *,
         expected: type[Record] | None = None,
         lang: str = "auto",
-    ) -> EntityView | None:
+    ) -> Prepared | None:
         entity = self._get_entity(key)
         if entity is None:
             return None
         probe = EntityView(entity, self._labels)
         selected = select_plan(self.plans, probe, expected)
         if selected is None:
-            return probe
+            return Prepared()
 
-        orig_lang = self._detect_orig_lang(entity, is_person=selected.model is Person)
-        pref = lang.strip().lower() or "auto"
-        chosen_lang = (
-            pref if pref != "auto" else (orig_lang if orig_lang in PRIMARY_LANGS else "en")
+        rule = selected.language
+        orig_lang = detect_orig_lang(rule, entity, resolve_codes=self._resolve_lang_codes)
+        chosen_lang = choose_lang(lang, orig_lang)
+        self._warm_labels(
+            [qid for prop in rule.label_props for qid in extract_item_ids(entity, prop)]
         )
-        missing: set[str] = set()
-        collector = EntityView(
-            entity,
-            self._labels,
-            missing,
-            lang=chosen_lang,
-            orig_lang=orig_lang,
-        )
-        for extractor in selected.fields.values():
-            extractor(collector)
-        self._warm_labels(sorted(missing))
-        return EntityView(entity, self._labels, lang=chosen_lang, orig_lang=orig_lang)
+        view = EntityView(entity, self._labels, lang=chosen_lang, orig_lang=orig_lang)
+        values = {name: extractor(view) for name, extractor in selected.fields.items()}
+        links = {name: list(ref.extract(view) or ()) for name, ref in selected.links.items()}
+        canon_key = str(selected.key(view) if selected.key is not None else key) or key
+        return Prepared(plan=selected, key=canon_key, fields=values, links=links)

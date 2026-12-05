@@ -1,9 +1,10 @@
-"""Extractor contracts: the public combinators of extract.py.
+"""Extractor and language-rule contracts.
 
-Plan authors compose claim/claims/kind_of/... — that composition is the
-public surface under test. Cases are tables of (entity, extractor,
-expected), so each branch (ranks, datavalue types, time precisions,
-language fallbacks, malformed claims) is one table row, not one test.
+Plan authors compose claim/claims/kind_of/... and a LanguageRule — that
+composition is the public surface under test. Cases are tables of (entity,
+extractor, expected), so each branch (ranks, datavalue types, time
+precisions, language fallbacks, malformed claims) is one table row, not
+one test.
 """
 
 import pytest
@@ -17,8 +18,21 @@ from pkit.meta.wikidata.extract import (
     has_class,
     item_ids,
     kind_of,
-    person_name,
-    work_title,
+)
+from pkit.meta.wikidata.language import (
+    LanguageRule,
+    description,
+    matches_lang,
+    normalize_lang,
+    pick_text,
+)
+
+PERSON_LANGUAGE = LanguageRule(code_prop="P103", text_prop="P1559", text_key="name")
+WORK_LANGUAGE = LanguageRule(
+    code_prop="P407",
+    text_prop="P1476",
+    text_key="title",
+    monolingual_first=True,
 )
 
 
@@ -153,7 +167,7 @@ def test_work_title_skips_malformed_monolinguals():
         "labels": {"en": {"value": "Fallback"}},
     }
 
-    assert work_title()(view(raw)) == "Real Title"
+    assert WORK_LANGUAGE.title(view(raw)) == "Real Title"
 
 
 @pytest.mark.parametrize("claims_map", ["junk", {"P31": "junk"}, {"P31": [42]}])
@@ -237,13 +251,13 @@ def test_ext_ids_skip_non_strings_and_duplicates():
 def test_name_layers_skip_malformed_entries():
     raw = {"labels": {"en": "raw-string", "fr": {"value": ""}, "de": {"value": "ok"}}}
 
-    assert person_name()(EntityView(raw, {}, lang="de")) == "ok"
+    assert PERSON_LANGUAGE.title(EntityView(raw, {}, lang="de")) == "ok"
 
 
 def test_name_falls_back_to_any_available_language():
     raw = {"labels": {"fr": {"value": "Seulement français"}}}
 
-    assert person_name()(view(raw)) == "Seulement français"
+    assert PERSON_LANGUAGE.title(view(raw)) == "Seulement français"
 
 
 def test_name_matches_regional_language_tags():
@@ -251,18 +265,78 @@ def test_name_matches_regional_language_tags():
     both = {"labels": {"fr": {"value": "français"}, "fr-ca": {"value": "canadien"}}}
     base_only = {"labels": {"fr": {"value": "français"}}}
 
-    assert person_name()(view(both, lang="fr-ca")) == "canadien"
-    assert person_name()(view(base_only, lang="fr-ca")) == "français"  # base tag fallback
+    assert PERSON_LANGUAGE.title(view(both, lang="fr-ca")) == "canadien"
+    assert PERSON_LANGUAGE.title(view(base_only, lang="fr-ca")) == "français"  # base tag fallback
 
 
-def test_label_of_uncached_qid():
-    assert EntityView({}, {}).label("Q1") == ""  # no collector: just empty
-
-    missing: set[str] = set()
-    EntityView({}, {}, missing).label("Q1")
-
-    assert missing == {"Q1"}  # collector records it for batch warming
+def test_label_of_uncached_qid_is_empty():
+    assert EntityView({}, {}).label("Q1") == ""
 
 
 def test_label_with_cached_empty_value_falls_through():
     assert EntityView({}, {"Q1": {"en": ""}}).label("Q1") == ""
+
+
+# --- language helpers ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("", ""),
+        (" EN_gb ", "en"),
+        ("vi-VN", "vi"),
+        ("zh-Hant", "zh"),
+        ("cmn", "zh"),
+        ("fr-CA", "fr-ca"),
+    ],
+)
+def test_normalize_lang(code, expected):
+    assert normalize_lang(code) == expected
+
+
+@pytest.mark.parametrize(
+    ("code", "wanted", "expected"),
+    [
+        ("", "en", False),
+        ("en-gb", "en", True),
+        ("zh-hans", "zh", True),
+        ("fr-ca", "fr", True),
+        ("fr-ca", "en", False),
+        ("de-de", "de-DE", True),
+    ],
+)
+def test_matches_lang(code, wanted, expected):
+    assert matches_lang(code, wanted) is expected
+
+
+def test_pick_text_falls_back_through_primary_then_any_layer():
+    layers = ({"fr": "français"}, {"de": "deutsch"})
+
+    assert pick_text(layers, lang="en") == "français"
+    assert pick_text(({"en": "english"},), lang="en") == "english"
+    assert pick_text(({},), lang="en") == ""
+
+
+def test_description_uses_the_view_language():
+    raw = {"descriptions": {"en": {"value": "writer"}}}
+
+    assert description()(view(raw)) == "writer"
+    assert description()(view({"descriptions": {"fr": {"value": "écrivain"}}}, lang="fr")) == (
+        "écrivain"
+    )
+
+
+def test_language_rule_i18n_tracks_primary_and_original_languages():
+    raw = {
+        "labels": {"en": {"value": "Name"}, "ja": {"value": "名前"}},
+        "descriptions": {"en": {"value": "desc"}},
+    }
+
+    assert PERSON_LANGUAGE.i18n(view(raw, orig_lang="ja")) == {
+        "i18n": {
+            "en": {"name": "Name", "description": "desc"},
+            "ja": {"name": "名前"},
+        }
+    }
+    assert PERSON_LANGUAGE.i18n(view({})) == {}

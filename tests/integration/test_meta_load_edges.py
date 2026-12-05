@@ -14,7 +14,7 @@ from wikidata_entities import _item_stmt, _str_stmt, entity, text_entity
 from pkit.meta import load
 from pkit.meta.db import MetaDB
 from pkit.meta.models import Person, Text
-from pkit.meta.source import LinkRef, Plan
+from pkit.meta.source import LinkRef, Plan, Prepared
 from pkit.meta.wikidata import API_URL, WikidataSource
 
 # --- the fake source ----------------------------------------------------------
@@ -346,6 +346,62 @@ def test_wikidata_source_owns_and_closes_its_client(monkeypatch):
         assert src.fetch("Q42") is None  # missing entity: client created, used, closed
 
     assert lifecycle == ["created", "request", "closed"]
+
+
+def test_wikidata_source_worker_proxy_inherits_override_and_opts_out(monkeypatch):
+    created = []
+
+    class RecordingClient:
+        def __init__(self, **kwargs):
+            created.append(kwargs["worker_proxy"])
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr("pkit.meta.wikidata.client.HttpClient", RecordingClient)
+
+    caller_proxy = "https://caller.example/?url="
+    for source, expected in (
+        (WikidataSource(), None),
+        (WikidataSource(worker_proxy=caller_proxy), caller_proxy),
+        (WikidataSource(worker_proxy=""), ""),
+    ):
+        with source as src:
+            src._client()
+        assert created[-1] == expected
+
+    monkeypatch.setenv("PKIT_META_WORKER_PROXY", "https://meta.example/?url=")
+    with WikidataSource() as src:
+        src._client()
+    assert created[-1] == "https://meta.example/?url="
+
+
+def test_load_reuses_prepared_plan_and_values(fake_source, db_path, monkeypatch):
+    """A Source returning Prepared is neither re-selected nor re-extracted."""
+
+    def explode(item):
+        raise AssertionError("load re-ran a plan extractor")
+
+    text = Plan(
+        model=Text,
+        when=lambda item: True,
+        key=explode,
+        fields={"title": explode},
+        links={"author_ids": LinkRef(explode)},
+    )
+    source = FakeSource({}, (text,))
+    source.fetch = lambda key, **kwargs: Prepared(
+        plan=text,
+        key="",  # empty canonical key falls back to the requested key
+        fields={"title": "Prepared"},
+        links={"author_ids": []},
+    )
+    monkeypatch.setattr(load, "SOURCES", (lambda: source,))
+
+    assert load.load("fake:Q1", db_path=db_path) == 1
+
+    record = _text_by_source_id(db_path, "Q1")
+    assert record.title == "Prepared"
 
 
 def test_wikidata_invalid_json_raises_type_error(wikidata, db_path):

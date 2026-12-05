@@ -142,14 +142,14 @@ class CleanupResult:
     dry_run: bool
 
 
-def _wayback_url(config_path: str | Path | None) -> str:
-    data = config.load(config_path)
-    return config.resolve(data, "archive", {"wayback_url": ""})["wayback_url"]
+def _wayback_url() -> str:
+    """The configured public base URL for wayback capture links."""
+    return config.resolve(config.load(), "archive", {"wayback_url": ""})["wayback_url"]
 
 
-def _backend(remote: str, wayback_url: str) -> RcloneBackend | WaybackBackend:
+def _backend(remote: str) -> RcloneBackend | WaybackBackend:
     if remote.startswith(WAYBACK):
-        return WaybackBackend(remote.removeprefix(WAYBACK), base_url=wayback_url)
+        return WaybackBackend(remote.removeprefix(WAYBACK), base_url=_wayback_url())
     return RcloneBackend(remote)
 
 
@@ -262,7 +262,6 @@ def drop(
     *,
     db_path: str | Path | None = None,
     cas_dir: str | Path | None = None,
-    config_path: str | Path | None = None,
 ) -> tuple[DropResult, ...]:
     """Delete local objects after proving one remote copy still exists.
 
@@ -281,14 +280,12 @@ def drop(
             if not record.locations:
                 raise ArchiveError(f"{record_id} has no remote copy; refusing to drop")
             hashes = hashes_of(record)
-            has_wayback = any(loc.startswith(WAYBACK) for loc in record.locations)
-            url = _wayback_url(config_path) if has_wayback else ""
             transient: TransientError | None = None
             last_error: ArchiveError | None = None
             checked = False
             for location in record.locations:
                 try:
-                    with _backend(location, url) as backend:
+                    with _backend(location) as backend:
                         status = backend.verify(location, hashes)
                 except TransientError as exc:
                     transient = exc
@@ -339,14 +336,12 @@ def match(
     remote: str,
     *,
     db_path: str | Path | None = None,
-    config_path: str | Path | None = None,
 ) -> MatchResult:
     """Register remote copies of known content. One listing, no transfer."""
-    url = _wayback_url(config_path) if remote.startswith(WAYBACK) else ""
     with ArchiveDB(db_path) as db:
         index = db.hash_index()
         matched = unknown = no_hash = 0
-        with _backend(remote, url) as backend:
+        with _backend(remote) as backend:
             for item in backend.list():
                 if not item.hashes:
                     no_hash += 1
@@ -368,7 +363,6 @@ def copy(
     *,
     db_path: str | Path | None = None,
     cas_dir: str | Path | None = None,
-    config_path: str | Path | None = None,
 ) -> CopyResult:
     """Check the destination, transfer only what is missing, register results.
 
@@ -378,7 +372,6 @@ def copy(
     root = abs_path(path)
     cas = find_cas(root, cas_dir)
     base = root if root.is_dir() and not root.is_symlink() else root.parent
-    url = _wayback_url(config_path) if remote.startswith(WAYBACK) else ""
     with ArchiveDB(db_path) as db:
         entries: list[Entry] = []
         for item in walk_files(root):
@@ -395,7 +388,7 @@ def copy(
                 )
             )
         registered: set[str] = set()
-        with _backend(remote, url) as backend:
+        with _backend(remote) as backend:
             present = {token for item in backend.list() for token in item.hashes}
             missing = [entry for entry in entries if not set(entry.hashes.identifiers) & present]
             wanted = {
@@ -423,7 +416,6 @@ def verify(
     *,
     db_path: str | Path | None = None,
     cas_dir: str | Path | None = None,
-    config_path: str | Path | None = None,
 ) -> tuple[VerifyResult, ...]:
     """Check content against local and remote copies. Reports, never prunes.
 
@@ -436,7 +428,7 @@ def verify(
         cas = find_cas(abs_path(path), cas_dir)
     except InputError:
         cas = None
-    url = _wayback_url(config_path)
+    url = _wayback_url()
     results: list[VerifyResult] = []
     # Read-only connection: sweeps run verify in parallel and must not
     # contend for the SQLite write lock on connect.
@@ -461,7 +453,7 @@ def verify(
             for location in record.locations:
                 if remotes and not any(selects(location, item, url) for item in wanted):
                     continue
-                with _backend(location, url) as backend:
+                with _backend(location) as backend:
                     checks.append(Check(location=location, status=backend.verify(location, hashes)))
             results.append(VerifyResult(record_id=record_id, checks=tuple(checks)))
     return tuple(results)
@@ -473,7 +465,6 @@ def get(
     *,
     db_path: str | Path | None = None,
     cas_dir: str | Path | None = None,
-    config_path: str | Path | None = None,
     progress: Callable[[Progress], None] | None = None,
 ) -> tuple[GetResult, ...]:
     """Restore local objects from remote copies, verifying the bytes.
@@ -502,7 +493,7 @@ def get(
         and cas not in target.parents
         and target != cas
     )
-    url = _wayback_url(config_path)
+    url = _wayback_url()
     results: list[GetResult] = []
     with ArchiveDB(db_path) as db:
         for item, record_id in wanted:
@@ -520,7 +511,7 @@ def get(
                 if remote is None or selects(location, remote, url)
             ]
             if not candidates and remote is not None:
-                with _backend(remote, url) as backend:
+                with _backend(remote) as backend:
                     candidates = [
                         entry.location
                         for entry in backend.list()
@@ -531,7 +522,7 @@ def get(
                 with tempfile.TemporaryDirectory() as tmp:
                     dest = Path(tmp) / hashes.sha256
                     try:
-                        with _backend(location, url) as backend:
+                        with _backend(location) as backend:
                             backend.fetch(location, dest, progress=progress)
                     except TransientError as exc:
                         transient = exc

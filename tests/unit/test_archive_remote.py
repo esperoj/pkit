@@ -48,12 +48,16 @@ def test_selects_never_matches_unparsable_wayback_location():
     assert not selects("wayback:junk", "wayback:https://host", wayback_url="https://host")
 
 
-def test_backend_dispatches_wayback_locations():
+def test_backend_dispatches_wayback_locations(tmp_path, monkeypatch):
     """wayback: locations build a WaybackBackend; anything else an RcloneBackend."""
-    with archive._backend("wayback:manga", "https://host") as backend:
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('[archive]\nwayback_url = "https://host"\n', encoding="utf-8")
+    monkeypatch.setenv("PKIT_CONFIG", str(config_file))
+
+    with archive._backend("wayback:manga") as backend:
         assert isinstance(backend, WaybackBackend)
 
-    with archive._backend("ia:x", "") as backend:
+    with archive._backend("ia:x") as backend:
         assert isinstance(backend, RcloneBackend)
 
 

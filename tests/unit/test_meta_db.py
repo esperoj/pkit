@@ -9,6 +9,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
+from dataclasses import field
 from pathlib import Path
 from typing import ClassVar, Literal
 
@@ -19,6 +20,7 @@ from pkit.meta import dump, load
 from pkit.meta.db import MetaDB
 from pkit.meta.models import (
     File,
+    Link,
     Person,
     Record,
     Software,
@@ -817,7 +819,7 @@ def test_dump_orders_by_id_in_sqlite(tmp_path):
 
 def test_model_derives_unique_and_array_fields():
     assert Person.unique == ("id", "slug", "identifiers")
-    assert File.unique == ("id", "slug", "sha256", "sha1", "md5")
+    assert File.unique == ("id", "slug", "sha256")
     assert "identifiers" in Person.array_fields
     assert "occupations" in Person.array_fields
     assert "extra" in Person.json_fields
@@ -838,6 +840,16 @@ def test_record_model_rejects_unqueryable_unique():
         @record_model
         class MissingUnique(Record):
             unique: ClassVar[tuple[str, ...]] = ("nope",)
+
+    with pytest.raises(ValueError, match="is not queryable"):
+
+        @record_model
+        class LinkUnique(Record):
+            links: ClassVar[tuple[Link, ...]] = (
+                Link("author_ids", "text_authors", "text_id", "person_id", "persons"),
+            )
+            author_ids: list[str] = field(default_factory=list)
+            unique: ClassVar[tuple[str, ...]] = ("author_ids",)
 
 
 def test_file_probe_instances_get_empty_ids():

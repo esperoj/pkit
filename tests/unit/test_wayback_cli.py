@@ -202,7 +202,6 @@ def test_cli_closes_client(run_cli, patch_save_url, monkeypatch):
     ("flag", "key", "value"),
     [
         ("--host", "host", "mirror.example"),
-        ("--url-prefix", "url_prefix", "https://proxy.example/"),
         ("--worker-proxy", "worker_proxy", "https://worker.example/?url="),
     ],
 )
@@ -230,7 +229,6 @@ def test_cli_help_lists_host(capsys):
     out = capsys.readouterr().out
     assert "--host" in out
     assert "PKIT_WAYBACK_HOST" in out
-    assert "--url-prefix" in out
     assert "--worker-proxy" in out
     assert "PKIT_WAYBACK_WORKER_PROXY" in out
 

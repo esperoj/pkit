@@ -15,7 +15,7 @@ from pkit.archive.wayback import WaybackBackend
 from pkit.lib import rclone as lib_rclone
 from pkit.lib.http import HttpClient, Response
 from pkit.lib.shell import CommandNotFound, ShellError
-from pkit.wayback.client import BASE_URL, CdxCapture, WaybackClient
+from pkit.wayback.client import BASE_URL, DEFAULT_HOST, CdxCapture, WaybackClient
 
 PAYLOAD = b"pandora"
 SHA1 = hashlib.sha1(PAYLOAD).hexdigest()
@@ -384,17 +384,12 @@ class TestWaybackBackend:
 
 
 class TestWaybackBackendRewriting:
-    def test_owned_http_gets_no_default_host_map(self):
-        """The default is the canonical host; mirrors are opt-in config."""
+    def test_owned_http_has_no_worker_proxy_by_default(self):
+        """The default is the canonical host with no transport of its own."""
         with WaybackBackend("manga", base_url="https://host") as backend:
-            assert backend._client.host_map == {}
-            assert backend._http.host_map == {}
-
-    def test_owned_http_follows_injected_client_host(self, fake_http):
-        client = WaybackClient(http=fake_http, lock_file="", host="mirror.example")
-        with WaybackBackend("manga", base_url="https://host", client=client) as backend:
-            assert backend._http.host_map == {"web.archive.org": "mirror.example"}
-        client.close()
+            assert backend._client.host == DEFAULT_HOST
+            assert backend._client.worker_proxy is None
+            assert backend._http.worker_proxy == ""
 
     def test_owned_http_follows_injected_client_worker_proxy(self, fake_http):
         """Capture downloads reach the archive the same way the client does."""
@@ -405,15 +400,38 @@ class TestWaybackBackendRewriting:
             worker_proxy="https://worker.example/?url=",
         )
         with WaybackBackend("manga", base_url="https://host", client=client) as backend:
-            assert backend._http.host_map == {"web.archive.org": "mirror.example"}
             assert backend._http.worker_proxy == "https://worker.example/?url="
         client.close()
 
-    def test_owned_http_follows_client_host_disabled(self, fake_http):
-        client = WaybackClient(http=fake_http, lock_file="", host="web.archive.org")
+    def test_owned_http_honors_client_worker_proxy_opt_out(self, fake_http):
+        client = WaybackClient(http=fake_http, lock_file="", worker_proxy="")
         with WaybackBackend("manga", base_url="https://host", client=client) as backend:
-            assert backend._http.host_map == {}
+            assert backend._http.worker_proxy == ""
         client.close()
+
+    def test_fetch_rewrites_canonical_location_to_mirror_host(self, fake_http, tmp_path):
+        canonical = f"{BASE_URL}/web/9id_/https://host/manga/v1.cbz"
+        mirrored = "https://mirror.example/web/9id_/https://host/manga/v1.cbz"
+        fake_http.on(mirrored, content=PAYLOAD)
+        client = WaybackClient(http=fake_http, lock_file="", host="mirror.example")
+
+        with WaybackBackend(
+            "manga", base_url="https://host", client=client, http=fake_http
+        ) as backend:
+            backend.fetch(f"wayback:{canonical}", tmp_path / "obj")
+
+        assert fake_http.requests[-1]["url"] == mirrored
+        assert (tmp_path / "obj").read_bytes() == PAYLOAD
+        client.close()
+
+    def test_fetch_keeps_canonical_location_on_default_host(self, fake_http, tmp_path):
+        url = f"{BASE_URL}/web/9id_/https://host/manga/v1.cbz"
+        fake_http.on(url, content=PAYLOAD)
+
+        with WaybackBackend("manga", base_url="https://host", http=fake_http) as backend:
+            backend.fetch(f"wayback:{url}", tmp_path / "obj")
+
+        assert fake_http.requests[-1]["url"] == url
 
     def test_owned_http_has_no_authorization_headers(self, patch_transport):
         """The owned download transport never carries SPN2 credentials."""

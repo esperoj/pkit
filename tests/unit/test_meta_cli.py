@@ -386,22 +386,25 @@ def test_find_empty_result_is_silent(run_cli, db_path):
     assert out == ""
 
 
-def test_gui_passes_host_and_port(run_cli, monkeypatch, db_path):
+def test_gui_passes_options(run_cli, monkeypatch, db_path):
     """The thin shell: options in, one gui() call out."""
     calls: dict[str, object] = {}
     monkeypatch.setattr(gui, "gui", lambda **kwargs: calls.update(kwargs) or 0)
 
-    code, _out, err = run_cli(main, ["gui", "--host", "127.0.0.2", "--port", "9001"])
+    code, _out, err = run_cli(
+        main,
+        ["gui", "--host", "127.0.0.2", "--port", "9001", "--plugins-dir", "/plugins"],
+    )
 
     assert code == EXIT_OK, err
-    assert calls == {"host": "127.0.0.2", "port": 9001}
+    assert calls == {"host": "127.0.0.2", "port": 9001, "plugins_dir": "/plugins"}
 
 
 def test_gui_without_datasette_is_a_usage_error(run_cli, monkeypatch, db_path):
-    monkeypatch.setattr(gui, "find_spec", lambda name: None)
+    monkeypatch.setattr(gui.shutil, "which", lambda name: None)
 
     code, out, err = run_cli(main, ["gui"])
 
     assert code == EXIT_USAGE
-    assert "pkit[gui]" in err
+    assert "not installed or not on PATH" in err
     assert out == ""

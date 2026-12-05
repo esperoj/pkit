@@ -59,15 +59,9 @@ class WaybackBackend(Closeable):
         owned = (client is None, http is None)
         self._client = client if client is not None else wayback_client.WaybackClient()
         if http is None:
-            # Downloads share the client's URL rewriting (mirror host and
-            # either transport, composed), but never its SPN2 Authorization
-            # headers. An empty mirror map passes None so the shared
-            # [http.hosts] table still applies.
-            http = HttpClient(
-                url_prefix=self._client.url_prefix or None,
-                worker_proxy=self._client.worker_proxy,
-                host_map=self._client.host_map or None,
-            )
+            # Downloads share the client's worker proxy but never its SPN2
+            # Authorization headers; the host rewrite happens per fetch().
+            http = HttpClient(worker_proxy=self._client.worker_proxy)
         self._http = http
         self._owned = owned
 
@@ -150,8 +144,14 @@ class WaybackBackend(Closeable):
     def fetch(
         self, location: str, dest: Path, *, progress: Callable[[Progress], None] | None = None
     ) -> None:
-        """Download the raw capture payload (aria2c when available; see http)."""
+        """Download the raw capture payload from the configured host.
+
+        Locations stay canonical; a mirror host replaces the BASE_URL
+        prefix for the transfer only (aria2c when available; see http).
+        """
         url = location.removeprefix(WAYBACK)
+        if self._client.host != wayback_client.DEFAULT_HOST:
+            url = f"https://{self._client.host}{url.removeprefix(wayback_client.BASE_URL)}"
         try:
             self._http.download(url, dest, progress=progress)
         except HttpError as exc:

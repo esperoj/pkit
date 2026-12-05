@@ -94,8 +94,8 @@ personal scale honest.
 | ~lib/*~                       | Tool-agnostic only; general wrappers (~aria2c~, ~rclone~) live beside it; scripts may import ~pkit.lib~ directly |
 | External-tool wrappers        | ~lib/aria2c.py~ and ~lib/rclone.py~ wrap the CLI; ~archive/rclone.py~ only adapts rows/Hashes onto them |
 | Wikidata                       | Stays in ~pkit.meta~: it maps onto record models, so it is not a lib wrapper |
-| URL rewriting                 | Only in ~lib/http.py~ (~url_prefix~, ~host_map~, ~worker_proxy~); SDKs return canonical URLs |
-| Optional dependencies          | ~datasette~ (the ~gui~ extra) is the only one, shells out for ~pkit meta gui~ and never imported elsewhere |
+| URL rewriting                 | ~lib/http.py~ owns the global ~worker_proxy~; tool hosts (a Wayback mirror) stay in the tool's client |
+| Optional dependencies          | None. ~datasette~ is an external command found on ~PATH~ for ~pkit meta gui~, never imported |
 | Version                       | Lives in ~pyproject.toml~; ~pkit.version.get_version()~ reads the installed metadata |
 | Version bumps                 | Via ~make bump VERSION=x.y.z~ / ~make release VERSION=x.y.z~; never by hand |
 
@@ -145,14 +145,11 @@ non-obvious abbreviations, cute names, generic names (~manager~, ~handler~).
 
 * 5. Dependencies
 
-stdlib first; pkit has zero required runtime dependencies. The one optional
-extra is ~gui~ — ~datasette~ for ~pkit meta gui~, never imported outside
-that command. A dependency is accepted only if it removes significant code
-*and* is stable. Packaging stays in the pip family: ~venv~ + ~pip~ +
-~pip-tools~ + ~pipx~ (see [[file:docs/workflow.org][docs/workflow.org]]).
-The extra installs from its own committed lock (~make install EXTRA=gui~);
-on Termux, installs take prebuilt Android wheels from the Termux index —
-same lock files either way.
+stdlib first; pkit has zero runtime dependencies and zero optional extras.
+~pkit meta gui~ shells out to a ~datasette~ binary found on ~PATH~; it is
+installed and updated outside pkit. A dependency is accepted only if it
+removes significant code *and* is stable. Packaging stays in the pip family:
+~venv~ + ~pip~ + ~pip-tools~ + ~pipx~ (see [[file:docs/workflow.org][docs/workflow.org]]).
 
 * 6. Testing
 

@@ -1,7 +1,8 @@
 """Declarative import plans: one Plan per record model.
 
-Adding a type means adding its classes, kind mapping, and Plan here —
-nothing else. QIDs and PIDs are Wikidata's own, so plans stay data.
+Adding a type means adding its classes, kind mapping, language rule, and
+Plan here — nothing else. QIDs and PIDs are Wikidata's own, so plans stay
+data.
 
 One QID -> kind table per plan is the single source of truth: `when`
 matches its keys, `kind` reads its values. Directors and performers stay
@@ -9,22 +10,21 @@ plain strings by design — Person links are a Text-only feature (the
 author is the one relationship worth its own table).
 """
 
+from dataclasses import dataclass
+
 from pkit.meta.models import Person, Software, Sound, Text, Video
 from pkit.meta.source import LinkRef, Plan, first
 from pkit.meta.wikidata.extract import (
     EntityView,
     claim,
     claims,
-    description,
     ext_ids,
     has_claim,
     has_class,
-    i18n_extra,
     item_ids,
     kind_of,
-    person_name,
-    work_title,
 )
+from pkit.meta.wikidata.language import LanguageRule, description
 
 __all__ = [
     "GAME_KINDS",
@@ -38,7 +38,34 @@ __all__ = [
     "TEXT_PLAN",
     "VIDEO_KINDS",
     "VIDEO_PLAN",
+    "WikidataPlan",
 ]
+
+
+@dataclass(frozen=True, kw_only=True)
+class WikidataPlan(Plan):
+    """A Plan plus the language rule that detects and renders its text."""
+
+    language: LanguageRule
+
+
+def _work_language(*label_props: str) -> LanguageRule:
+    """The shared rule for non-person items: P407 language, P1476 title."""
+    return LanguageRule(
+        code_prop="P407",
+        text_prop="P1476",
+        text_key="title",
+        label_props=label_props,
+        monolingual_first=True,
+    )
+
+
+PERSON_LANGUAGE = LanguageRule(
+    code_prop="P103",
+    text_prop="P1559",
+    text_key="name",
+    label_props=("P21", "P27", "P106"),
+)
 
 # Games ride Software; their classes map to kind "game" and any game-ID
 # property implies the same, so game detection stays data.
@@ -159,12 +186,13 @@ def _duration(view: EntityView) -> int:
         return 0
 
 
-PERSON_PLAN = Plan(
+PERSON_PLAN = WikidataPlan(
     model=Person,
     when=has_class("Q5"),
     key=_entity_id,
+    language=PERSON_LANGUAGE,
     fields={
-        "name": person_name(),
+        "name": PERSON_LANGUAGE.title,
         "gender": claim("P21", lang="en"),
         "birth_date": claim("P569"),
         "death_date": claim("P570"),
@@ -178,18 +206,21 @@ PERSON_PLAN = Plan(
             P496="orcid",
             P648="openlibrary",
         ),
-        "extra": i18n_extra(person=True),
+        "extra": PERSON_LANGUAGE.i18n,
     },
 )
 
-SOFTWARE_PLAN = Plan(
+SOFTWARE_LANGUAGE = _work_language("P179", "P178", "P123", "P400", "P306", "P136", "P275")
+
+SOFTWARE_PLAN = WikidataPlan(
     model=Software,
     when=lambda view: (
         has_class(*SOFTWARE_KINDS)(view) or has_claim(*_GAME_ID_PROPS, *_SOFTWARE_PROPS)(view)
     ),
     key=_entity_id,
+    language=SOFTWARE_LANGUAGE,
     fields={
-        "title": work_title(),
+        "title": SOFTWARE_LANGUAGE.title,
         "kind": _software_kind,
         "publication_date": first(claim("P577"), claim("P571")),
         "description": description(),
@@ -220,16 +251,19 @@ SOFTWARE_PLAN = Plan(
             P4763="crates",
             P2209="sourceforge",
         ),
-        "extra": i18n_extra(),
+        "extra": SOFTWARE_LANGUAGE.i18n,
     },
 )
 
-TEXT_PLAN = Plan(
+TEXT_LANGUAGE = _work_language("P179", "P123", "P136", "P407")
+
+TEXT_PLAN = WikidataPlan(
     model=Text,
     when=lambda view: has_class(*TEXT_KINDS)(view) or has_claim(*_TEXT_ID_PROPS)(view),
     key=_entity_id,
+    language=TEXT_LANGUAGE,
     fields={
-        "title": work_title(),
+        "title": TEXT_LANGUAGE.title,
         "kind": kind_of(TEXT_KINDS, props=("P7937", "P31"), default="text"),
         "publication_date": first(claim("P577"), claim("P571")),
         "lang": claim("P407", lang="en"),
@@ -248,19 +282,22 @@ TEXT_PLAN = Plan(
             P1085="librarything",
             P2969="goodreads",
         ),
-        "extra": i18n_extra(),
+        "extra": TEXT_LANGUAGE.i18n,
     },
     links={
         "author_ids": LinkRef(item_ids("P50"), model=Person),
     },
 )
 
-VIDEO_PLAN = Plan(
+VIDEO_LANGUAGE = _work_language("P179", "P57", "P272", "P136", "P407")
+
+VIDEO_PLAN = WikidataPlan(
     model=Video,
     when=lambda view: has_class(*VIDEO_KINDS)(view) or has_claim(*_VIDEO_ID_PROPS)(view),
     key=_entity_id,
+    language=VIDEO_LANGUAGE,
     fields={
-        "title": work_title(),
+        "title": VIDEO_LANGUAGE.title,
         "kind": kind_of(VIDEO_KINDS, default="video"),
         "publication_date": first(claim("P577"), claim("P571")),
         "lang": claim("P407", lang="en"),
@@ -275,16 +312,19 @@ VIDEO_PLAN = Plan(
             P4947="tmdb",
             P4983="tmdb-tv",
         ),
-        "extra": i18n_extra(),
+        "extra": VIDEO_LANGUAGE.i18n,
     },
 )
 
-SOUND_PLAN = Plan(
+SOUND_LANGUAGE = _work_language("P179", "P175", "P264", "P136", "P407")
+
+SOUND_PLAN = WikidataPlan(
     model=Sound,
     when=lambda view: has_class(*SOUND_KINDS)(view) or has_claim(*_SOUND_ID_PROPS)(view),
     key=_entity_id,
+    language=SOUND_LANGUAGE,
     fields={
-        "title": work_title(),
+        "title": SOUND_LANGUAGE.title,
         "kind": kind_of(SOUND_KINDS, default="sound"),
         "publication_date": first(claim("P577"), claim("P571")),
         "lang": claim("P407", lang="en"),
@@ -298,11 +338,11 @@ SOUND_PLAN = Plan(
             P436="musicbrainz",
             P1243="isrc",
         ),
-        "extra": i18n_extra(),
+        "extra": SOUND_LANGUAGE.i18n,
     },
 )
 
-PLANS: tuple[Plan, ...] = (
+PLANS: tuple[WikidataPlan, ...] = (
     PERSON_PLAN,
     SOFTWARE_PLAN,
     TEXT_PLAN,

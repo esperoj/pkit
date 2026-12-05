@@ -298,9 +298,30 @@ class MetaDB(Database):
                 )
         return found
 
+    def _duplicates(self, cls: type[Record], name: str) -> list[str]:
+        """Values of one unique field carried by more than one row in cls."""
+        table = sql.quote(cls.table)
+        column = sql.quote(name)
+        if name in cls.array_fields:
+            query = (
+                f"SELECT _u.value FROM {table}, json_each({table}.{column}) AS _u "
+                "WHERE _u.value <> '' "
+                f"GROUP BY _u.value HAVING count(DISTINCT {table}.id) > 1"
+            )
+        else:
+            query = (
+                f"SELECT {column} FROM {table} WHERE {column} <> '' "
+                f"GROUP BY {column} HAVING count(*) > 1"
+            )
+        return [
+            f"duplicate {'identifier' if name == 'identifiers' else name} {row[0]!r} "
+            f"in {cls.table!r}"
+            for row in self.conn.execute(query)
+        ]
+
     def validate(self) -> list[str]:
-        """Orphan links, duplicate ids (across tables), per-table duplicate
-        identifiers, and duplicate sha256s in files."""
+        """Orphan links, duplicate ids across tables, and duplicate unique
+        fields per table (identifiers, sha256, ... from each model's unique)."""
         issues: list[str] = []
         models = stored_models()
         for cls in models:
@@ -324,15 +345,7 @@ class MetaDB(Database):
                 else:
                     seen[rid] = cls.table
         for cls in models:
-            table = sql.quote(cls.table)
-            rows = self.conn.execute(
-                f"SELECT _id.value FROM {table}, json_each({table}.identifiers) AS _id "
-                "WHERE _id.value <> '' "
-                f"GROUP BY _id.value HAVING count(DISTINCT {table}.id) > 1"
-            )
-            issues.extend(f"duplicate identifier {row[0]!r} in {cls.table!r}" for row in rows)
-        rows = self.conn.execute(
-            "SELECT sha256 FROM files WHERE sha256 <> '' GROUP BY sha256 HAVING count(*) > 1"
-        )
-        issues.extend(f"duplicate sha256 {row[0]!r} in 'files'" for row in rows)
+            for name in cls.unique:
+                if name != "id":
+                    issues.extend(self._duplicates(cls, name))
         return issues

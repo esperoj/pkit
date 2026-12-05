@@ -1,24 +1,32 @@
 """pkit meta gui: the argv it serves, the writes it grants, the failures it maps.
 
-Datasette is a boundary pkit does not own, so the process spawn is faked the
-same way the rclone binary is: what is asserted is pkit's side of the wire —
-module invocation, the four write grants, host/port/db, the migrate-first
-guarantee, and the missing-dependency diagnostic.
+Datasette is a boundary pkit does not own, so the PATH lookup and process
+spawn are faked the same way the rclone binary is: what is asserted is
+pkit's side of the wire — the executable, the four write grants,
+host/port/plugins/db, the migrate-first guarantee, and the diagnostics.
 """
 
 import subprocess
-import sys
+from pathlib import Path
 
 import pytest
 
+from pkit.meta import config as meta_config
 from pkit.meta import gui
 from pkit.meta.db import MetaDB
 
-CLI = [sys.executable, "-m", "datasette", "serve"]
+DATASETTE = "/opt/datasette/bin/datasette"
+CLI = [DATASETTE, "serve"]
 
 
 @pytest.fixture
-def serve(monkeypatch):
+def installed(monkeypatch):
+    """datasette found on PATH, whatever the host has installed."""
+    monkeypatch.setattr(gui.shutil, "which", lambda name: DATASETTE)
+
+
+@pytest.fixture
+def serve(installed, monkeypatch):
     """Capture the argv subprocess.run would receive; the child exits 0."""
     seen = {}
 
@@ -30,25 +38,18 @@ def serve(monkeypatch):
     return seen
 
 
-@pytest.fixture
-def installed(monkeypatch):
-    """datasette present at the minimum supported version, whatever the venv has."""
-    monkeypatch.setattr(gui, "find_spec", lambda name: object())
-    monkeypatch.setattr(gui.metadata, "version", lambda name: gui._MIN_DATASETTE)
-
-
 def test_write_actions_are_the_row_level_ones():
     """Row writes on every table — and nothing that could drift the schema."""
     assert gui.WRITE_ACTIONS == ("insert-row", "update-row", "delete-row", "execute-write-sql")
     assert not {"create-table", "alter-table", "drop-table"} & set(gui.WRITE_ACTIONS)
 
 
-def test_gui_serves_the_db_with_every_write_granted(installed, serve, db_path):
+def test_gui_serves_the_db_with_every_write_granted(serve, db_path):
     code = gui.gui(host="127.0.0.2", port=9001, db_path=db_path)
 
     assert code == 0
     args = serve["args"]
-    assert args[:4] == CLI
+    assert args[:2] == CLI
     grants = [args[i + 1] for i, arg in enumerate(args) if arg == "-s"]
     assert grants == [f"permissions.{action}.unauthenticated" for action in gui.WRITE_ACTIONS]
     for i, arg in enumerate(args):
@@ -59,15 +60,16 @@ def test_gui_serves_the_db_with_every_write_granted(installed, serve, db_path):
     assert args[-1] == str(db_path)
 
 
-def test_gui_uses_datasettes_own_defaults(installed, serve, db_path):
+def test_gui_uses_its_own_defaults(serve, db_path):
     gui.gui(db_path=db_path)
 
     args = serve["args"]
     assert args[args.index("--host") + 1] == "127.0.0.1"
     assert args[args.index("--port") + 1] == "8001"
+    assert "--plugins-dir" not in args
 
 
-def test_gui_creates_and_migrates_the_database_first(installed, serve, tmp_path):
+def test_gui_creates_and_migrates_the_database_first(serve, tmp_path):
     db = tmp_path / "records.db"
 
     gui.gui(db_path=db)
@@ -81,15 +83,66 @@ def test_gui_creates_and_migrates_the_database_first(installed, serve, tmp_path)
     assert {"_migrations", "files", "texts", "persons"} <= tables
 
 
-def test_gui_returns_datasettes_exit_code(installed, monkeypatch, db_path):
+def test_gui_passes_an_explicit_plugins_dir(serve, db_path, tmp_path):
+    plugins = tmp_path / "plugins"
+
+    gui.gui(db_path=db_path, plugins_dir=plugins)
+
+    args = serve["args"]
+    assert args[args.index("--plugins-dir") + 1] == str(plugins)
+    assert args[-1] == str(db_path)
+
+
+def test_gui_reads_plugins_dir_from_meta_config(installed, monkeypatch, db_path, tmp_path):
+    plugins = tmp_path / "configured-plugins"
+    monkeypatch.setenv("PKIT_META_PLUGINS_DIR", str(plugins))
+    seen = {}
+
+    def fake_run(args, **kwargs):
+        seen["args"] = list(args)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(gui.subprocess, "run", fake_run)
+
+    gui.gui(db_path=db_path)
+
+    assert seen["args"][seen["args"].index("--plugins-dir") + 1] == str(plugins)
+
+
+def test_meta_config_carries_plugins_dir_and_worker_proxy(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(
+        '[meta]\nplugins_dir = "~/plugins"\nworker_proxy = "https://worker/?url="\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PKIT_CONFIG", str(config_file))
+    monkeypatch.delenv("PKIT_META_PLUGINS_DIR", raising=False)
+    monkeypatch.delenv("PKIT_META_WORKER_PROXY", raising=False)
+
+    cfg = meta_config.load()
+
+    assert cfg.plugins_dir == Path("~/plugins").expanduser()
+    assert cfg.worker_proxy == "https://worker/?url="
+    monkeypatch.setenv("PKIT_META_WORKER_PROXY", "https://env/?url=")
+    assert meta_config.load().worker_proxy == "https://env/?url="
+    monkeypatch.setenv("PKIT_META_WORKER_PROXY", "")  # empty counts as unset
+    assert meta_config.load().worker_proxy == "https://worker/?url="
+
+
+def test_gui_returns_zero_on_success(serve, db_path):
+    assert gui.gui(db_path=db_path) == 0
+
+
+def test_gui_nonzero_datasette_exit_is_a_clean_error(serve, monkeypatch, db_path):
     monkeypatch.setattr(
         gui.subprocess, "run", lambda args, **kwargs: subprocess.CompletedProcess(args, 3)
     )
 
-    assert gui.gui(db_path=db_path) == 3
+    with pytest.raises(ValueError, match="exited with status 3"):
+        gui.gui(db_path=db_path)
 
 
-def test_gui_interrupted_by_the_terminal_exits_130(installed, monkeypatch, db_path):
+def test_gui_interrupted_by_the_terminal_exits_130(serve, monkeypatch, db_path):
     def interrupted(args, **kwargs):
         raise KeyboardInterrupt
 
@@ -99,47 +152,7 @@ def test_gui_interrupted_by_the_terminal_exits_130(installed, monkeypatch, db_pa
 
 
 def test_gui_without_datasette_is_a_usage_error(monkeypatch):
-    monkeypatch.setattr(gui, "find_spec", lambda name: None)
+    monkeypatch.setattr(gui.shutil, "which", lambda name: None)
 
-    with pytest.raises(ValueError, match=r"pkit\[gui\]"):
+    with pytest.raises(ValueError, match="not installed or not on PATH"):
         gui.gui(db_path="unused.db")
-
-
-def test_gui_with_old_datasette_names_the_required_version(monkeypatch):
-    """0.65 is the stable release; the write permissions need 1.0."""
-    monkeypatch.setattr(gui, "find_spec", lambda name: object())
-    monkeypatch.setattr(gui.metadata, "version", lambda name: "0.65.6")
-
-    with pytest.raises(ValueError, match=r"too old.*>=1\.0a46"):
-        gui.gui(db_path="unused.db")
-
-
-def test_gui_trusts_importable_datasette_without_distribution_metadata(
-    installed, serve, monkeypatch, db_path
-):
-    def missing(name):
-        raise gui.metadata.PackageNotFoundError(name)
-
-    monkeypatch.setattr(gui.metadata, "version", missing)
-
-    assert gui.gui(db_path=db_path) == 0
-
-
-@pytest.mark.parametrize(
-    ("version", "supported"),
-    [
-        ("1.0a46", True),
-        ("1.0a45", False),
-        ("1.0b1", True),
-        ("1.0", True),
-        ("1", True),
-        ("0.65.6", False),
-        ("not-a-version", True),
-    ],
-)
-def test_datasette_version_gate(version, supported):
-    assert gui._at_least(version, gui._MIN_DATASETTE) is supported
-
-
-def test_datasette_version_gate_trusts_an_unparseable_minimum():
-    assert gui._at_least("1.0", "not-a-version") is True

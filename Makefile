@@ -8,23 +8,6 @@ PY := $(BIN)/python
 PIP := $(PY) -m pip
 COMPILE := $(BIN)/pip-compile --strip-extras
 
-# Optional dependency extra to also install (a name from pyproject.toml): its
-# committed lock requirements-<EXTRA>.txt is installed by `make dev` and
-# injected by `make install`. Usage: make install EXTRA=gui / make dev EXTRA=gui.
-EXTRA ?=
-
-# Termux (Android) is where $PREFIX points into /data/data/com.termux
-# ($TERMUX_VERSION as a fallback signal). There, dependency installs take the
-# Termux User Repository PyPI index for prebuilt Android wheels -- PyPI has
-# none for compiled packages such as pydantic-core (Rust), which would
-# otherwise mean a source build on device -- and wheels only, so a package
-# the index has not built yet fails fast instead of starting that build.
-TERMUX := $(or $(findstring com.termux,$(PREFIX)),$(TERMUX_VERSION))
-ifneq ($(TERMUX),)
-PIPFLAGS := --extra-index-url https://termux-user-repository.github.io/pypi/ --only-binary :all:
-INJECTARGS := --pip-args='$(PIPFLAGS)'
-endif
-
 .PHONY: help
 help: ## Show available make targets.
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_-]+:.*?##/ { printf "  %-15s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -38,26 +21,23 @@ lock: venv ## Re-resolve dependencies; rewrite requirements*.txt (keeps current 
 	$(PIP) install -q pip-tools
 	$(COMPILE) -o requirements.txt pyproject.toml
 	$(COMPILE) --extra dev -c requirements.txt -o requirements-dev.txt pyproject.toml
-	$(COMPILE) --extra gui -c requirements.txt -o requirements-gui.txt pyproject.toml
 
 .PHONY: upgrade
 upgrade: venv ## Re-resolve all dependencies to their latest versions.
 	$(PIP) install -q pip-tools
 	$(COMPILE) --upgrade -o requirements.txt pyproject.toml
 	$(COMPILE) --upgrade --extra dev -c requirements.txt -o requirements-dev.txt pyproject.toml
-	$(COMPILE) --upgrade --extra gui -c requirements.txt -o requirements-gui.txt pyproject.toml
 
 .PHONY: dev
-dev: venv ## Install locked dev dependencies and pkit (editable) into the venv. [EXTRA=gui]
+dev: venv ## Install locked dev dependencies and pkit (editable) into the venv.
 	@test -f requirements-dev.txt || $(MAKE) lock
-	$(PIP) install $(PIPFLAGS) -r requirements-dev.txt $(if $(EXTRA),-r requirements-$(EXTRA).txt)
+	$(PIP) install -r requirements-dev.txt
 	$(PIP) install --no-deps -e .
 
 .PHONY: install
-install: ## Install pkit globally with pipx using locked runtime deps. [EXTRA=gui]
+install: ## Install pkit globally with pipx using locked runtime deps.
 	@test -f requirements.txt || $(MAKE) lock
 	$(PIPX) install --force --pip-args='--constraint requirements.txt' .
-	$(if $(EXTRA),$(PIPX) inject pkit --force -r requirements-$(EXTRA).txt $(INJECTARGS))
 
 .PHONY: uninstall
 uninstall: ## Remove the global pkit installation managed by pipx.

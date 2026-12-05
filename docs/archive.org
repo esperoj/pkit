@@ -124,18 +124,15 @@ wayback_url = "https://files.example.com"
 
 [wayback]
 host = "archive.esperoj.eu.org"   # opt-in mirror rewriting web.archive.org requests
-worker_proxy = ""                 # or wrap wayback URLs in a worker proxy, ".../?url="
+worker_proxy = ""                 # or wrap wayback URLs in a worker proxy, ".../?url="; empty inherits [http]
 
 [http]
-url_prefix = ""                   # or route all rewritten hosts through a proxy
+worker_proxy = ""                 # global transport wrapper, ".../?url="
 downloader = "auto"               # auto | aria2c | http (auto prefers aria2c)
-
-[http.hosts]
-"web.archive.org" = "archive.esperoj.eu.org"
 #+end_src
 
 ~PKIT_ARCHIVE_WAYBACK_URL~, ~PKIT_WAYBACK_HOST~, ~PKIT_WAYBACK_WORKER_PROXY~,
-~PKIT_HTTP_URL_PREFIX~ and ~PKIT_HTTP_DOWNLOADER~ override them. Stored
+~PKIT_HTTP_WORKER_PROXY~ and ~PKIT_HTTP_DOWNLOADER~ override them. Stored
 ~wayback:~ locations are always canonical ~https://web.archive.org/...~ URLs;
 the mirror host or either proxy only rewrites requests at the transport layer
 (see [[file:wayback.org][docs/wayback.org]]).

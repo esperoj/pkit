@@ -23,6 +23,7 @@ from collections.abc import Callable, Generator, Iterator, Sequence
 from json import dumps
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -183,11 +184,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8", "replace") if length else ""
         server = self.server
         assert isinstance(server, _Server)
+        # A worker proxy wraps the real target in ?url=; routes are keyed by
+        # the unwrapped URL's path, so the same route serves both transports.
+        wrapped = parse_qs(urlsplit(self.path).query).get("url")
+        target = wrapped[0] if wrapped else self.path
+        route_path = urlsplit(target).path
         server.requests.append(
-            {"method": self.command, "path": self.path, "headers": dict(self.headers), "body": body}
+            {
+                "method": self.command,
+                "path": self.path,
+                "target": target,
+                "headers": dict(self.headers),
+                "body": body,
+            }
         )
         status, content_type, payload, extra, delay = server.routes.get(
-            (self.command, self.path.partition("?")[0]),
+            (self.command, route_path),
             (404, "text/plain", "not found", {}, 0.0),
         )
         if delay:
@@ -362,10 +374,12 @@ def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv("PKIT_CONFIG", str(tmp_path / "isolated-config.toml"))
     for key in (
-        "PKIT_HTTP_URL_PREFIX",
+        "PKIT_HTTP_WORKER_PROXY",
         "PKIT_HTTP_DOWNLOADER",
         "PKIT_WAYBACK_HOST",
         "PKIT_WAYBACK_WORKER_PROXY",
+        "PKIT_META_WORKER_PROXY",
+        "PKIT_META_PLUGINS_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
     # aria2c pinned off the same way — the module-local which() binding, so
@@ -527,7 +541,7 @@ def install_backend(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeBacken
 
     def _install(**kwargs: Any) -> FakeBackend:
         backend = FakeBackend(**kwargs)
-        monkeypatch.setattr("pkit.archive._backend", lambda remote, url: backend)
+        monkeypatch.setattr("pkit.archive._backend", lambda remote: backend)
         return backend
 
     return _install

@@ -102,20 +102,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help=f"Internet Archive secret key (env {ENV_SECRET_KEY}).",
     )
     parser.add_argument(
-        "--url-prefix",
-        dest="url_prefix",
-        default=None,
-        help="URL prefix placed before rewritten Wayback URLs (overrides the configured worker proxy).",
-    )
-    parser.add_argument(
         "--worker-proxy",
         dest="worker_proxy",
         default=None,
         help=(
-            "Worker proxy prefix wrapping rewritten Wayback URLs percent-encoded,"
+            "Worker proxy prefix wrapping Wayback URLs percent-encoded,"
             " ending with the query assignment, e.g. 'https://worker.example/?url='"
-            " (env PKIT_WAYBACK_WORKER_PROXY, [wayback] worker_proxy; the mirror host"
-            " rewrite is applied first)."
+            " (env PKIT_WAYBACK_WORKER_PROXY, [wayback] worker_proxy; empty inherits"
+            " [http] worker_proxy, '' opts out)."
         ),
     )
     parser.add_argument(
@@ -206,7 +200,6 @@ def _make_client(args: argparse.Namespace) -> WaybackClient:
     return WaybackClient(
         api_key=args.api_key,
         api_secret=args.api_secret,
-        url_prefix=args.url_prefix,
         worker_proxy=args.worker_proxy,
         host=args.host,
         lock_file=args.lock_file,

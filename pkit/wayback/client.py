@@ -3,16 +3,14 @@
 This module is library-only. It should not know stdout/stderr or exit codes.
 Success returns structured dataclasses; failure raises typed exceptions.
 All HTTP goes through pkit.lib.http so the whole toolkit shares one
-session, timeout and error type. URL rewriting is delegated to the
-HttpClient and composes: an opt-in mirror host ([wayback] host) rewrites
-web.archive.org onto the chosen host, then one transport (worker proxy
-or url prefix) carries the rewritten URL. Every URL this client builds
-is canonical https://web.archive.org/..., and so are the results it
-returns.
+session, timeout and error type. A mirror host ([wayback] host) is
+applied here: API endpoints are https://{host}{path}, and results are
+rewritten back to the canonical https://web.archive.org/... form. The
+transport (the shared worker proxy) stays HttpClient's concern.
 """
 
 import fcntl
-import os
+import tempfile
 import time
 from collections.abc import Sequence
 from contextlib import contextmanager
@@ -28,7 +26,14 @@ BASE_URL = "https://web.archive.org"
 # The canonical host is the default: a mirror is opt-in per machine
 # (--host / PKIT_WAYBACK_HOST / [wayback] host), never baked into the library.
 DEFAULT_HOST = "web.archive.org"
-DEFAULT_LOCK_FILE = "/tmp/spn2_submit.lock"
+
+
+def _default_lock_file() -> str:
+    """The submission lock in the platform temp dir ($TMPDIR on Termux)."""
+    return str(Path(tempfile.gettempdir()) / "spn2_submit.lock")
+
+
+DEFAULT_LOCK_FILE = _default_lock_file()
 ENV_ACCESS_KEY = "INTERNET_ARCHIVE_ACCESS_KEY"
 ENV_SECRET_KEY = "INTERNET_ARCHIVE_SECRET_KEY"
 
@@ -126,22 +131,10 @@ def distinct_captures(captures: Sequence[CdxCapture]) -> list[CdxCapture]:
     return list(seen.values())
 
 
-def host_map_for(host: str) -> dict[str, str]:
-    """The Wayback host rewrite for one configured mirror host.
-
-    An empty map — host "web.archive.org" or "" — means no rewrite:
-    requests and downloads go to the canonical host as written.
-    """
-    if not host or host.lower() == "web.archive.org":
-        return {}
-    return {"web.archive.org": host}
-
-
-def _wayback_settings() -> tuple[str, str]:
-    """The [wayback] section: the mirror host and the worker proxy."""
-    data = config.load()
-    values = config.resolve(data, "wayback", {"host": DEFAULT_HOST, "worker_proxy": ""})
-    return str(values["host"]), str(values["worker_proxy"])
+def _wayback_settings() -> dict[str, Any]:
+    """The [wayback] section (host, worker_proxy, credential fallbacks)."""
+    section = config.load().get("wayback")
+    return section if isinstance(section, dict) else {}
 
 
 class WaybackClient(Closeable):
@@ -157,26 +150,35 @@ class WaybackClient(Closeable):
         *,
         api_key: str | None = None,
         api_secret: str | None = None,
-        url_prefix: str | None = None,
         worker_proxy: str | None = None,
         host: str | None = None,
         lock_file: str | None = DEFAULT_LOCK_FILE,
         timeout: float | None = 120.0,
         http: HttpClient | None = None,
     ) -> None:
-        self.api_key = os.getenv(ENV_ACCESS_KEY) if api_key is None else api_key
-        self.api_secret = os.getenv(ENV_SECRET_KEY) if api_secret is None else api_secret
-        self.url_prefix = url_prefix or ""
-        cfg_host, cfg_worker_proxy = _wayback_settings()
-        self.host = cfg_host if host is None else host
-        if self.url_prefix:
-            # An explicit url prefix is the ad-hoc transport choice and wins
-            # over the configured worker proxy; the mirror host still applies.
-            self.worker_proxy = ""
-        elif worker_proxy is None:
-            self.worker_proxy = cfg_worker_proxy
+        section = _wayback_settings()
+        self.api_key = (
+            api_key
+            if api_key is not None
+            else config.pick(ENV_ACCESS_KEY, section.get("access_key"), None)
+        )
+        self.api_secret = (
+            api_secret
+            if api_secret is not None
+            else config.pick(ENV_SECRET_KEY, section.get("secret_key"), None)
+        )
+        configured_host = config.pick("PKIT_WAYBACK_HOST", section.get("host"), DEFAULT_HOST)
+        chosen = str(host if host is not None else configured_host)
+        self.host = DEFAULT_HOST if not chosen or chosen.lower() == DEFAULT_HOST else chosen
+        if worker_proxy is None:
+            configured_proxy = config.pick(
+                "PKIT_WAYBACK_WORKER_PROXY", section.get("worker_proxy"), None
+            )
+            # Empty/unset inherits the global [http] worker proxy through
+            # HttpClient (None); an explicit "" opts out.
+            self.worker_proxy = str(configured_proxy) if configured_proxy else None
         else:
-            self.worker_proxy = worker_proxy
+            self.worker_proxy = str(worker_proxy)
         self.lock_file = DEFAULT_LOCK_FILE if lock_file is None else lock_file
         self.timeout = timeout
         self._owns_http = http is None
@@ -184,28 +186,12 @@ class WaybackClient(Closeable):
             headers = {"Accept": "application/json"}
             if self.api_key and self.api_secret:
                 headers["Authorization"] = f"LOW {self.api_key}:{self.api_secret}"
-            # The mirror host and the transport compose: the map rewrites
-            # web.archive.org onto the chosen host, the proxy carries the
-            # rewritten URL. A canonical wayback host passes None so the
-            # shared [http.hosts] table still applies — the [wayback] host
-            # wins over it for web.archive.org when it names a mirror.
             http = HttpClient(
                 timeout=timeout,
                 headers=headers,
-                url_prefix=self.url_prefix or None,
                 worker_proxy=self.worker_proxy,
-                host_map=self.host_map or None,
             )
         self._http = http
-
-    @property
-    def host_map(self) -> dict[str, str]:
-        """The Wayback mirror rewrite, whatever transport carries the URLs.
-
-        Empty when the host is canonical ("web.archive.org" or "") — the
-        transport (worker proxy or url prefix) is then the only rewrite.
-        """
-        return host_map_for(self.host)
 
     def close(self) -> None:
         """Close the underlying HTTP session if owned by this client."""
@@ -213,8 +199,8 @@ class WaybackClient(Closeable):
             self._http.close()
 
     def _endpoint(self, path: str) -> str:
-        """Canonical endpoint URL; the HttpClient applies any rewriting."""
-        return f"{BASE_URL}{path}"
+        """The endpoint on the configured host (canonical by default)."""
+        return f"https://{self.host}{path}"
 
     def _request(
         self,

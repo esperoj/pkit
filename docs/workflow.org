@@ -12,7 +12,6 @@ locking is ~pip-compile~, installing is ~pip~.
 
 #+begin_src sh
 make dev            # venv + locked dev dependencies + pkit (editable)
-make dev EXTRA=gui  # same, plus the locked gui extra (datasette tree)
 make check          # format-check, lint, types, tests with coverage
 #+end_src
 
@@ -21,9 +20,9 @@ make check          # format-check, lint, types, tests with coverage
 line per package, ~name==version~ — then adds ~pkit~ itself editable with
 ~--no-deps~: the project is never resolved, only installed.
 
-~EXTRA=<name>~ does the same for an optional dependency extra: the extra's
-committed lock ~requirements-<name>.txt~ is installed into the same venv,
-so the gui tree lands at its locked pins too.
+pkit has no runtime dependencies and no optional extras. ~pkit meta gui~
+runs a ~datasette~ command from ~PATH~; install and update it with its own
+tool (for example ~pipx install datasette~), outside pkit's locks.
 
 * Locking
 
@@ -37,7 +36,6 @@ are declared in one place only, and write:
 
 - ~requirements.txt~ — runtime dependencies (currently empty: pkit has none)
 - ~requirements-dev.txt~ — runtime + dev dependencies (a superset)
-- ~requirements-gui.txt~ — the optional ~gui~ extra (datasette for ~pkit meta gui~)
 
 The dev lock is compiled with ~-c requirements.txt~ so shared pins stay
 identical between the two files. Locks are plain version pins — no
@@ -54,7 +52,6 @@ files. Dependabot also watches the lock files monthly.
 
 #+begin_src sh
 make install              # pipx venv: pkit + locked runtime deps
-make install EXTRA=gui    # same venv, plus the locked gui extra
 make uninstall
 #+end_src
 
@@ -63,55 +60,6 @@ One pipx command, nothing resolved to "latest":
 ~pipx install --force --pip-args='--constraint requirements.txt' .~ — ~pkit~
 plus every dependency constrained to the locked versions. Every version
 in the pipx venv comes from the committed lock; nothing floats.
-
-~EXTRA=gui~ appends one more: the extra's lock file goes straight into
-the same venv (~pipx inject pkit --force -r requirements-gui.txt~), so
-datasette and its tree install as the exact committed pins — still
-nothing resolved, nothing floated.
-
-* Termux (Android)
-
-Termux is the one platform where stock PyPI cannot serve everything:
-compiled packages — pydantic-core (Rust, maturin) is the one the ~gui~
-tree needs — have no Android wheels on PyPI, so plain ~pip~ falls back to
-a source build on the phone. The Termux User Repository builds those
-wheels and publishes them as a PyPI index at
-~https://termux-user-repository.github.io/pypi/~.
-
-The Makefile detects Termux (~$PREFIX~ under ~/data/data/com.termux~;
-~$TERMUX_VERSION~ as fallback) and, only there, runs every dependency
-install with two extra pip flags:
-
-- ~--extra-index-url https://termux-user-repository.github.io/pypi/~ —
-  Android wheels where they exist (pydantic-core==2.50.5 installs as an
-  ~android_24_arm64_v8a~ wheel for the Pythons the index has built);
-  everything else keeps coming from PyPI, which stays the primary index.
-- ~--only-binary :all:~ — no source builds on the device: when the pinned
-  version has no Android wheel yet, the install fails immediately instead
-  of starting a doomed Rust build.
-
-~make install~, ~make install EXTRA=gui~ and ~make dev~ all take these
-flags, and only on the ~-r requirements*.txt~ installs — never on the
-local ~pkit~ build itself, which is a local directory, not an index
-artifact. The dev tools are a different story: ~ruff~ and ~ty~ are also
-Rust binaries without Android wheels in the index, so ~make dev~ on
-device is out of scope — it fails fast under the wheels-only guard
-rather than starting builds.
-
-** One lock, no Termux copy
-
-No lock file changes for any of this. The locks record ~name==version~
-pins — not artifacts, not indexes — so the same single
-~requirements-gui.txt~ installs on desktop Linux and on Termux: which
-index serves a wheel is an install-time concern, and the Makefile owns
-install time. A second, Termux-specific lock would be a copy of the PyPI
-one that drifts on every ~make upgrade~ and breaks the rule that one
-committed lock works everywhere.
-
-The Termux builds lag PyPI by days; the wheels-only guard turns a
-missing build into an immediate, explicit error, and the remedy is
-small: wait for the build, or move that one pin (~make upgrade~, or edit
-the pin and ~make lock~).
 
 * Why ~pip-compile~ and not ~pip lock~ / ~pylock.toml~
 

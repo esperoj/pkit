@@ -65,11 +65,12 @@ def record_model(cls):
 
     list/dict defaults -> JSON text columns, link keys -> own table, rest -> scalar.
     array_fields splits the JSON columns into lists (queryable through
-    json_each) and dicts (extra, not queryable). unique names the fields
-    that identify a record for deduplication (slug, identifiers, hashes);
-    every name must be queryable, so a bad one fails at class definition
-    time. The type name is resolved by type_name(); see its docstring for
-    why the field default is read instead of cls.type.
+    json_each) and dicts (extra, not queryable). unique names the scalar or
+    array fields that identify a record for deduplication (slug,
+    identifiers, hashes); a link field is a relationship, not identity, so
+    it fails at class definition time like any other non-column name. The
+    type name is resolved by type_name(); see its docstring for why the
+    field default is read instead of cls.type.
     """
     cls = dataclass(cls, frozen=True, slots=True, kw_only=True)
     skip = {"id", "type", "slug"} | {link.key for link in cls.links}
@@ -77,9 +78,7 @@ def record_model(cls):
     cls.json_fields = tuple(f.name for f in fs if f.default_factory in (list, dict))
     cls.array_fields = tuple(f.name for f in fs if f.default_factory is list)
     cls.scalar_fields = tuple(f.name for f in fs if f.name not in cls.json_fields)
-    queryable = {"id", "slug", *cls.scalar_fields, *cls.array_fields} | {
-        link.key for link in cls.links
-    }
+    queryable = {"id", "slug", *cls.scalar_fields, *cls.array_fields}
     for name in cls.unique:
         if name not in queryable:
             raise ValueError(f"unique field {name!r} on {cls.__name__} is not queryable")
@@ -220,7 +219,7 @@ class File(Record):
 
     type: Literal["file"] = "file"
     table: ClassVar[str] = "files"
-    unique: ClassVar[tuple[str, ...]] = ("id", "slug", "sha256", "sha1", "md5")
+    unique: ClassVar[tuple[str, ...]] = ("id", "slug", "sha256")
 
     id: str = ""
     name: str = ""

@@ -11,7 +11,7 @@ from typing import Any, Protocol
 
 from pkit.meta.models import Record
 
-__all__ = ["LinkRef", "Plan", "Source", "first", "select_plan"]
+__all__ = ["LinkRef", "Plan", "Prepared", "Source", "first", "select_plan"]
 
 
 def first(*extractors: Callable[[Any], Any]) -> Callable[[Any], Any]:
@@ -46,11 +46,27 @@ class Plan:
     key: Callable[[Any], Any] | None = None
 
 
-def select_plan(
-    plans: Sequence[Plan],
+@dataclass(frozen=True)
+class Prepared:
+    """One fetched item already matched to a plan and extracted once.
+
+    Sources that can extract eagerly return this from fetch() instead of a
+    raw item: load then reuses the selected plan, canonical key, field
+    values and child keys rather than running select_plan and every field
+    extractor a second time. plan is None when no plan matched.
+    """
+
+    plan: Plan | None = None
+    key: Any = None
+    fields: Mapping[str, Any] = field(default_factory=dict)
+    links: Mapping[str, Sequence[str]] = field(default_factory=dict)
+
+
+def select_plan[P: Plan](
+    plans: Sequence[P],
     item: Any,
     expected: type[Record] | None = None,
-) -> Plan | None:
+) -> P | None:
     """The plan for one item: first when() match, or the expected model's plan.
 
     With expected set, a matching plan of that model wins over other matches;

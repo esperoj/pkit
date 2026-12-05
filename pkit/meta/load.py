@@ -16,7 +16,7 @@ from pkit.meta import config
 from pkit.meta.db import MetaDB
 from pkit.meta.models import Record, new_id, type_name
 from pkit.meta.serialize import from_dict
-from pkit.meta.source import Source, select_plan
+from pkit.meta.source import Prepared, Source, select_plan
 from pkit.meta.wikidata import WikidataSource
 
 __all__ = ["SOURCES", "VALID_LANGS", "load"]
@@ -164,14 +164,20 @@ def _load_source(
                     raise ValueError(f"{src.name} item {key!r} not found")
                 return None
 
-            plan = select_plan(src.plans, item, expected)
+            # Sources that extract eagerly return Prepared: reuse their plan
+            # and values instead of selecting and extracting again.
+            prepared = item if isinstance(item, Prepared) else None
+            plan = prepared.plan if prepared is not None else select_plan(src.plans, item, expected)
             if plan is None:
                 visiting.discard(key)
                 if expected is None:
                     raise ValueError(f"unsupported {src.name} item {key!r}")
                 return None
 
-            canon_key = str(plan.key(item) if plan.key is not None else key) or key
+            if prepared is not None:
+                canon_key = str(prepared.key or key) or key
+            else:
+                canon_key = str(plan.key(item) if plan.key is not None else key) or key
             if canon_key in resolved:
                 visiting.discard(key)
                 resolved[key] = resolved[canon_key]
@@ -188,7 +194,12 @@ def _load_source(
                     return existing.id
             visiting.add(canon_key)
 
-            values = {name: extractor(item) for name, extractor in plan.fields.items()}
+            if prepared is not None:
+                values = dict(prepared.fields)
+                link_keys = prepared.links
+            else:
+                values = {name: extractor(item) for name, extractor in plan.fields.items()}
+                link_keys = {name: ref.extract(item) for name, ref in plan.links.items()}
             canonical_id = f"{src.name}:{canon_key}"
             tokens = [canonical_id, *(values.get("identifiers") or ())]
             # Deduplication keys on the model's identifiers: the canonical
@@ -200,7 +211,7 @@ def _load_source(
 
             for link_field, ref in plan.links.items():
                 child_ids: list[str] = []
-                for child_key in ref.extract(item) or ():
+                for child_key in link_keys.get(link_field) or ():
                     if not child_key:
                         continue
                     child_id = _import_key(str(child_key), expected=ref.model)

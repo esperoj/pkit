@@ -110,10 +110,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     gui_cmd = sub.add_parser(
         "gui",
-        help="Browse the database in Datasette, writes enabled (gui extra; Ctrl-C stops).",
+        help="Browse the database in Datasette from PATH, writes enabled (Ctrl-C stops).",
     )
     gui_cmd.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     gui_cmd.add_argument("--port", type=int, default=8001, help="Port (default: 8001).")
+    gui_cmd.add_argument(
+        "--plugins-dir",
+        default=None,
+        help="Datasette plugins directory (default: [meta] plugins_dir or PKIT_META_PLUGINS_DIR).",
+    )
     gui_cmd.set_defaults(func=_gui)
     return parser
 
@@ -207,7 +212,7 @@ def _find(args: argparse.Namespace) -> int:
 
 def _gui(args: argparse.Namespace) -> int:
     try:
-        return gui.gui(host=args.host, port=args.port)
+        return gui.gui(host=args.host, port=args.port, plugins_dir=args.plugins_dir)
     except (OSError, ValueError) as exc:
         return fail(str(exc), exit_code=EXIT_USAGE)
 

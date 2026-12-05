@@ -1,122 +1,34 @@
-"""Language handling, entity parsing, and extractor combinators.
+"""Pure Wikidata decoding: claims, datavalues, times, and label lookups.
 
 Everything here turns one fetched Wikidata entity into plain field values
-(strings, string lists, extra dicts) — no model or plan knowledge.
+(strings, string lists, extra dicts). Language policy — tag matching,
+fallback order, titles and i18n — lives in language.py.
 """
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from pkit.meta.wikidata.language import matches_lang, normalize_lang, pick_text
+
 __all__ = [
-    "LANG_QIDS",
-    "PRIMARY_LANGS",
     "EntityView",
     "claim",
     "claims",
-    "description",
     "entity_lang_code",
     "ext_ids",
     "extract_item_ids",
     "has_claim",
     "has_class",
-    "i18n_extra",
     "item_ids",
     "kind_of",
     "monolingual_map",
-    "normalize_lang",
-    "person_name",
     "text_map",
-    "work_title",
 ]
-
-PRIMARY_LANGS = ("en", "vi", "zh")
-_LANG_TAGS: dict[str, tuple[str, ...]] = {
-    "zh": (
-        "zh-hans",
-        "zh-cn",
-        "zh",
-        "zh-sg",
-        "zh-hant",
-        "zh-tw",
-        "zh-hk",
-        "zh-mo",
-        "zh-classical",
-        "lzh",
-        "yue",
-        "zh-yue",
-    ),
-    "en": ("en", "en-gb", "en-us"),
-    "vi": ("vi",),
-}
-_ZH_ALIASES = frozenset({*_LANG_TAGS["zh"], "cmn", "wuu"})
-LANG_QIDS: dict[str, str] = {
-    "Q1860": "en",  # English
-    "Q9199": "vi",  # Vietnamese
-    "Q7850": "zh",  # Chinese
-    "Q9192": "zh",  # Mandarin Chinese
-    "Q727694": "zh",  # Standard Chinese
-    "Q37041": "zh",  # Classical Chinese
-    "Q13414913": "zh",  # Simplified Chinese
-    "Q18130932": "zh",  # Traditional Chinese
-    "Q9186": "zh",  # Cantonese
-    "Q5287": "ja",  # Japanese
-    "Q9176": "ko",  # Korean
-    "Q150": "fr",  # French
-    "Q188": "de",  # German
-    "Q1321": "es",  # Spanish
-    "Q652": "it",  # Italian
-    "Q5146": "pt",  # Portuguese
-    "Q7737": "ru",  # Russian
-    "Q13955": "ar",  # Arabic
-    "Q397": "la",  # Latin
-    "Q7411": "nl",  # Dutch
-    "Q809": "pl",  # Polish
-    "Q9217": "th",  # Thai
-    "Q9240": "id",  # Indonesian
-    "Q9027": "sv",  # Swedish
-    "Q9043": "no",  # Norwegian
-    "Q1568": "hi",  # Hindi
-    "Q11059": "sa",  # Sanskrit
-}
-
-
-def normalize_lang(code: str) -> str:
-    tag = code.strip().lower().replace("_", "-")
-    if not tag:
-        return ""
-    if tag in _ZH_ALIASES or tag.startswith("zh-"):
-        return "zh"
-    if tag == "en" or tag.startswith("en-"):
-        return "en"
-    if tag == "vi" or tag.startswith("vi-"):
-        return "vi"
-    return tag
-
-
-def _tags_for(lang: str, available: Iterable[str]) -> list[str]:
-    if lang in _LANG_TAGS:
-        return list(_LANG_TAGS[lang])
-    tags = [lang]
-    base, sep, _ = lang.partition("-")
-    if sep and base:
-        tags.append(base)
-    prefix = f"{base or lang}-"
-    tags.extend(sorted(key for key in available if key.startswith(prefix) and key not in tags))
-    return tags
-
-
-def _lang_matches(raw_code: str, wanted: str) -> bool:
-    code = raw_code.strip().lower().replace("_", "-")
-    if not code:
-        return False
-    if wanted in _LANG_TAGS:
-        return code in _LANG_TAGS[wanted] or code.startswith(f"{wanted}-")
-    target = wanted.lower()
-    return code == target or code.startswith(f"{target}-")
 
 
 def text_map(mapping: Any) -> dict[str, str]:
+    """Normalize a Wikidata labels/descriptions map to code -> text."""
     if not isinstance(mapping, dict):
         return {}
     out: dict[str, str] = {}
@@ -126,60 +38,19 @@ def text_map(mapping: Any) -> dict[str, str]:
     return out
 
 
-def _exact_from_layers(layers: Sequence[Mapping[str, str]], lang: str) -> str:
-    available = {key for layer in layers for key in layer}
-    for tag in _tags_for(lang, available):
-        for layer in layers:
-            value = layer.get(tag)
-            if value:
-                return value
-    return ""
-
-
-def _pick_from_layers(
-    layers: Sequence[Mapping[str, str]],
-    *,
-    lang: str,
-    fallback: bool = True,
-    orig_lang: str = "",
-) -> str:
-    if not fallback:
-        return _exact_from_layers(layers, lang)
-    order: list[str] = []
-    for cand in (lang, *PRIMARY_LANGS, orig_lang):
-        if cand and cand not in order:
-            order.append(cand)
-    for cand in order:
-        hit = _exact_from_layers(layers, cand)
-        if hit:
-            return hit
-    for layer in layers:
-        for value in layer.values():
-            if value:
-                return value
-    return ""
-
-
 @dataclass(frozen=True)
 class EntityView:
-    """Fetched Wikidata entity paired with a label cache and target language.
-
-    When missing is provided, label() records uncached QIDs so callers can
-    batch-fetch them in one request before re-evaluating the plan.
-    """
+    """Fetched Wikidata entity paired with a label cache and target language."""
 
     raw: dict[str, Any]
     labels: Mapping[str, Mapping[str, str]]
-    missing: set[str] | None = None
     lang: str = "en"
     orig_lang: str = ""
 
     def label(self, qid: str, *, lang: str | None = None) -> str:
         """One referenced item's label in lang (default: the view language)."""
         if qid in self.labels:
-            return _pick_from_layers((self.labels[qid],), lang=lang or self.lang)
-        if self.missing is not None:
-            self.missing.add(qid)
+            return pick_text((self.labels[qid],), lang=lang or self.lang)
         return ""
 
 
@@ -288,7 +159,7 @@ def _decode_value(
             return view.label(str(value["id"]), lang=item_lang or view.lang)
         return ""
     if dtype == "monolingualtext" and isinstance(value, dict):
-        if mono_lang is not None and not _lang_matches(str(value.get("language") or ""), mono_lang):
+        if mono_lang is not None and not matches_lang(str(value.get("language") or ""), mono_lang):
             return ""
         return str(value.get("text") or "")
     if dtype == "time" and isinstance(value, dict):
@@ -298,78 +169,6 @@ def _decode_value(
     if dtype == "string" and value is not None:
         return str(value)
     return ""
-
-
-def description() -> Callable[[EntityView], str]:
-    """Extract an entity's description in the view language."""
-    return lambda view: _pick_from_layers(
-        (text_map(view.raw.get("descriptions")),),
-        lang=view.lang,
-        orig_lang=view.orig_lang,
-    )
-
-
-def work_title() -> Callable[[EntityView], str]:
-    """Extract a work's title from P1476 and labels, respecting script priority."""
-
-    def _extract(view: EntityView) -> str:
-        return _pick_from_layers(
-            (monolingual_map(view.raw, "P1476"), text_map(view.raw.get("labels"))),
-            lang=view.lang,
-            orig_lang=view.orig_lang,
-        )
-
-    return _extract
-
-
-def person_name() -> Callable[[EntityView], str]:
-    """Extract a person's name from labels and P1559 (name in native language)."""
-
-    def _extract(view: EntityView) -> str:
-        return _pick_from_layers(
-            (text_map(view.raw.get("labels")), monolingual_map(view.raw, "P1559")),
-            lang=view.lang,
-            orig_lang=view.orig_lang,
-        )
-
-    return _extract
-
-
-def _tracked_langs(orig_lang: str) -> tuple[str, ...]:
-    langs = list(PRIMARY_LANGS)
-    if orig_lang and orig_lang not in PRIMARY_LANGS:
-        langs.append(orig_lang)
-    return tuple(sorted(langs))
-
-
-def i18n_extra(*, person: bool = False) -> Callable[[EntityView], dict[str, Any]]:
-    """Build extra['i18n'] for en, vi, zh, plus orig_lang if outside those three."""
-    text_key = "name" if person else "title"
-
-    def _extract(view: EntityView) -> dict[str, Any]:
-        labels = text_map(view.raw.get("labels"))
-        descriptions = text_map(view.raw.get("descriptions"))
-        if person:
-            text_layers: tuple[Mapping[str, str], ...] = (
-                labels,
-                monolingual_map(view.raw, "P1559"),
-            )
-        else:
-            text_layers = (monolingual_map(view.raw, "P1476"), labels)
-        i18n: dict[str, dict[str, str]] = {}
-        for code in _tracked_langs(view.orig_lang):
-            entry: dict[str, str] = {}
-            text = _pick_from_layers(text_layers, lang=code, fallback=False)
-            if text:
-                entry[text_key] = text
-            desc = _pick_from_layers((descriptions,), lang=code, fallback=False)
-            if desc:
-                entry["description"] = desc
-            if entry:
-                i18n[code] = entry
-        return {"i18n": i18n} if i18n else {}
-
-    return _extract
 
 
 def claims(*props: str, lang: str | None = None) -> Callable[[EntityView], list[str]]:

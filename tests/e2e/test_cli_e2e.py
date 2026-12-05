@@ -18,10 +18,12 @@ from pathlib import Path
 
 import pytest
 
-from pkit.wayback.client import BASE_URL, DEFAULT_HOST
+from pkit.wayback.client import BASE_URL
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-WB = f"/https://{DEFAULT_HOST}"  # request path the local server sees behind --url-prefix
+# The local server unwraps the worker proxy's ?url= value: routes are keyed
+# by the target URL's path.
+WB = ""
 
 
 def run_pkit(
@@ -153,8 +155,8 @@ def test_wayback_save_reads_stdin_over_a_real_pipe(http_server):
 
     proc = run_pkit(
         "wayback",
-        "--url-prefix",
-        f"{http_server.url}/",
+        "--worker-proxy",
+        f"{http_server.url}/?url=",
         "--lock-file",
         "",
         "save",
