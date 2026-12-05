@@ -113,8 +113,8 @@ rewrites compose:
 
 Redirects are always followed manually (rewriting or not): 301/302/303
 become GET, 307/308 keep method and body, and ~Authorization~ is dropped
-when a redirect leaves the trusted hosts (the mirrors; a proxied hop stays
-on the proxy's host, so it remains trusted).
+when a redirect leaves the current host (a proxied hop is carried onto the
+proxy's own host, so it stays trusted).
 
 Every other ~HttpClient~ user (~WaybackBackend.fetch~ downloads, Wikidata
 imports) shares only the global transport:

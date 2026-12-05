@@ -75,11 +75,20 @@ LANG_QIDS: dict[str, str] = {
 
 
 class _View(Protocol):
-    """The slice of EntityView the language rules need."""
+    """The slice of EntityView the language rules need.
 
-    raw: dict[str, Any]
-    lang: str
-    orig_lang: str
+    Members are read-only: EntityView is a frozen dataclass, and frozen
+    attributes cannot satisfy read-write protocol members.
+    """
+
+    @property
+    def raw(self) -> dict[str, Any]: ...
+
+    @property
+    def lang(self) -> str: ...
+
+    @property
+    def orig_lang(self) -> str: ...
 
 
 def normalize_lang(code: str) -> str:

@@ -424,8 +424,8 @@ def test_find_one_by_identifiers(db):
 def test_find_one_by_hash_fields(db):
     db.put(File(id=ID, size=3, sha256=SHA256, sha1=SHA1, md5=MD5))
 
-    for field, value in (("sha256", SHA256), ("sha1", SHA1), ("md5", MD5)):
-        record = db.find_one(File, where={field: value})
+    for name, value in (("sha256", SHA256), ("sha1", SHA1), ("md5", MD5)):
+        record = db.find_one(File, where={name: value})
         assert isinstance(record, File)
         assert record.id == ID
     assert db.find_one(File, where={"sha1": "0" * 40}) is None

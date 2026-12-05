@@ -15,7 +15,7 @@ from tests.conftest import FakeResponse
 from pkit.lib.cli import EXIT_ERROR, EXIT_TEMPFAIL, EXIT_USAGE
 from pkit.lib.http import Response
 from pkit.wayback.cli import main
-from pkit.wayback.client import BASE_URL, DEFAULT_HOST, WaybackClient
+from pkit.wayback.client import BASE_URL, WaybackClient
 
 # The local server unwraps the worker proxy's ?url= value, so routes are
 # keyed by the target URL's path; the host does not appear in them.

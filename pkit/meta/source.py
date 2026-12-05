@@ -86,11 +86,14 @@ class Source(Protocol):
 
     Construction must be side-effect free (match() runs on a bare
     instance); fetch() opens whatever resources it needs and close()
-    releases them.
+    releases them. plans is read-only so a source can declare a narrower
+    plan type (WikidataPlan) than the Sequence[Plan] callers consume.
     """
 
     name: str
-    plans: Sequence[Plan]
+
+    @property
+    def plans(self) -> Sequence[Plan]: ...
 
     def match(self, url: str) -> str | None:
         """Return the source-native key for url, or None if not handled."""

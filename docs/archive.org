@@ -79,8 +79,9 @@ single file (even dangling), a CAS path, or a ~sha256:<hex>~ id.
 results. ~verify~ treats ~"local"~ as a pseudo-location, so remote-only
 checks need no local content.
 
-All functions accept ~db_path=~ and ~cas_dir=~ overrides; remote ones also accept
-~config_path=~.
+All functions accept ~db_path=~ and ~cas_dir=~ overrides; the remaining
+settings (~[archive] wayback_url~, ~[http]~, ~[wayback]~) are read from
+~pkit.lib.config~ — no per-call config paths.
 
 * Backends
 

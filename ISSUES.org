@@ -329,7 +329,9 @@ Plan for this when v1
     datasette is the boundary pkit does not own, so tests fake the spawn the
     same way the rclone binary is faked; the grants were verified by hand
     against 1.0a46 (insert 201, update 200, delete 200 through the running
-* TODO Remove Datasette packaging; keep pkit meta gui as a PATH launcher with plugins
+    server).
+
+* DONE Remove Datasette packaging; keep pkit meta gui as a PATH launcher with plugins
   - Remove =[project.optional-dependencies].gui= from =pyproject.toml= and delete
     =requirements-gui.txt=.
   - Remove =EXTRA=, =TERMUX=, =PIPFLAGS=, and =INJECTARGS= from =Makefile=; simplify
@@ -346,8 +348,20 @@ Plan for this when v1
   - Update =pkit/meta/cli.py=, =docs/meta.org=, =tests/unit/test_meta_gui.py=, and
     =tests/unit/test_meta_cli.py=.
   - Tags: :meta: :gui: :datasette: :packaging: :cleanup:
+  - Done as the PATH launcher: the =gui= extra and =requirements-gui.txt= are
+    gone and the Makefile lost =EXTRA=, =TERMUX=, =PIPFLAGS= and =INJECTARGS=
+    (zero deps, zero extras again — README.org and docs/workflow.org say
+    so). =gui.py= finds datasette with =shutil.which= — no =find_spec=, no
+    =importlib.metadata.version=, no =_VERSION_RE= / =_at_least= gate (a
+    separate install's metadata is not inspectable anyway): a missing binary
+    or a non-zero child exit is one clean usage error. Kept migrate-first,
+    the four row-level =-s permissions.<action>.unauthenticated true=
+    grants, =--host= and =--port=; added =--plugins-dir= (CLI flag and
+    =[meta] plugins_dir= / =$PKIT_META_PLUGINS_DIR= via =pkit.lib.config=).
+    =pkit/meta/cli.py=, docs/meta.org, =test_meta_gui.py= and
+    =test_meta_cli.py= follow the new contract.
 
-* TODO Simplify HTTP transport to configurable worker_proxy only; move host handling to wayback
+* DONE Simplify HTTP transport to configurable worker_proxy only; move host handling to wayback
   - =pkit/lib/http.py=:
     - Remove =url_prefix= (=PKIT_HTTP_URL_PREFIX=, =[http] url_prefix=) and =host_map=
       (=[http.hosts]=, =host_map==) completely from =HttpClient= and =_http_config()=.
@@ -382,8 +396,23 @@ Plan for this when v1
       =test_wayback_client.py=, =test_wayback_cli.py=, =test_archive_backends.py=.
     - Update =README.org=, =docs/wayback.org=, =docs/meta.org=, and =docs/archive.org=.
   - Tags: :http: :wayback: :meta: :archive: :simplify:
+  - Done: =HttpClient= owns exactly one rewrite — =worker_proxy= (=None=
+    inherits =[http] worker_proxy=, a non-empty string overrides, =""= opts
+    out); =url_prefix=, =host_map= and =[http.hosts]= are gone,
+    =resolve_url()= only wraps (idempotently) and =_hop_headers()= is a pure
+    same-host check. Wayback keeps =--worker-proxy= /
+    =$PKIT_WAYBACK_WORKER_PROXY= / =[wayback] worker_proxy= and owns the
+    host: =[wayback] host= / =--host= (default =DEFAULT_HOST =
+    "web.archive.org"=) builds =https://{host}{path}= endpoints while
+    results stay canonical =BASE_URL=; =WaybackBackend.list()= keeps
+    canonical locations and =fetch()= rewrites =BASE_URL= onto the client's
+    host, sharing its worker proxy. =[meta] worker_proxy= /
+    =$PKIT_META_WORKER_PROXY= rides =WikidataSource= with the same inherit /
+    override / opt-out semantics. =tests/conftest.py='s LocalServer unwraps
+    the proxy's =?url== and dispatches on the target path; the listed tests
+    and README.org / docs/{wayback,meta,archive}.org are migrated.
 
-* TODO Centralize all config and env reading through pkit.lib.config; drop config_path args
+* DONE Centralize all config and env reading through pkit.lib.config; drop config_path args
   - Remove =config_path== parameter from all =pkit/archive/__init__.py= functions (=drop=,
     =match=, =copy=, =verify=, =get=) and delete =_wayback_url(config_path)=.
   - Route every config and environment lookup through =pkit.lib.config= (no raw =os.getenv= or
@@ -399,8 +428,18 @@ Plan for this when v1
     and scripts always take effect immediately.
   - Update =docs/archive.org= (remove =config_path== mention) and tests.
   - Tags: :config: :lib: :archive: :wayback: :meta: :cleanup:
+  - Done: =config_path== is gone from every =pkit.archive= function and
+    =_wayback_url()= resolves =[archive] wayback_url= through
+    =config.resolve(config.load(), ...)=. =http= reads its section the same
+    way; the wayback client resolves =host=, =worker_proxy= and the IA
+    credentials (=INTERNET_ARCHIVE_ACCESS_KEY= / =INTERNET_ARCHIVE_SECRET_KEY=
+    with =[wayback] access_key= / =secret_key= fallbacks) through
+    =config.pick= / =resolve= instead of raw =os.getenv=; =[meta]= carries
+    =plugins_dir= and =worker_proxy= alongside the rest. =config.load()=
+    stays stateless (no global cache), so =$PKIT_CONFIG= and env overrides
+    land immediately; docs/archive.org no longer mentions =config_path==.
 
-* TODO Clean up Wikidata mechanical engine vs declarative rules (keep Source for new sources)
+* DONE Clean up Wikidata mechanical engine vs declarative rules (keep Source for new sources)
   - Keep =pkit/meta/source.py= (=Source=, =Plan=, =LinkRef=) and =load.py= intact for future
     sources, while untangling Wikidata-specific rules from the fetching/extraction engine:
     - Split pure Wikidata claim/datavalue/time/label decoding in =pkit/meta/wikidata/extract.py=
@@ -412,8 +451,20 @@ Plan for this when v1
     - Eliminate running =select_plan= and all field extractors twice per item across
       =WikidataSource.fetch()= and =load._import_key()= (warm labels once, extract once).
   - Tags: :meta: :wikidata: :refactor:
+  - Done: =extract.py= is pure decoding (claims, datavalues, times, label
+    maps); the language policy — =PRIMARY_LANGS=, tag matching, fallback
+    order, titles, i18n — lives in =wikidata/language.py= as =LanguageRule=
+    (=code_prop=, =text_prop=, =label_props=, =title()=, =i18n()=); the PIDs
+    (=P103=, =P407=, =P1476=, =P1559=) and the Person-vs-work split are
+    declarations in =plans.py= (=PERSON_LANGUAGE=, =_work_language()=), so
+    =client.py= carries no per-model knowledge. Extraction runs once:
+    =WikidataSource.fetch()= returns a =Prepared= (plan, canonical key,
+    fields, links) that =load._import_key()= reuses — labels warmed once,
+    extractors run once. =Source= / =Plan= / =LinkRef= stay for future
+    sources; =Source.plans= is a read-only protocol member so a
+    =Sequence[WikidataPlan]= satisfies it.
 
-* TODO Drive MetaDB.validate() from cls.unique
+* DONE Drive MetaDB.validate() from cls.unique
   - Update =MetaDB.validate()= in =pkit/meta/db.py= to iterate over =cls.unique= for each model
     in =stored_models()= instead of hardcoding =identifiers= and =files.sha256= SQL:
     - Keep the cross-table =id= uniqueness check (and skip ="id"= in the per-table loop; check
@@ -423,24 +474,37 @@ Plan for this when v1
     (matching =test_validate_reports_duplicate_sha256_but_not_sha1_or_md5= and =ArchiveDB.file_record=).
   - Update =test_model_derives_unique_and_array_fields= in =tests/unit/test_meta_db.py=.
   - Tags: :meta: :db: :cleanup:
+  - Done: =validate()= walks =cls.unique= per stored model (skipping ="id"=,
+    which the cross-table pass already owns); =_duplicates()= branches on
+    =array_fields= (=json_each=) vs plain columns through =pkit.lib.sql=;
+    =@record_model= rejects a =unique= entry that is not a queryable scalar
+    or array field; =File.unique = ("id", "slug", "sha256")= keeps =sha1= /
+    =md5= as plain non-unique lookup hashes.
 
-* TODO Fix duplicate dev dependencies in pyproject.toml
+* DONE Fix duplicate dev dependencies in pyproject.toml
   - Remove duplicate ="ty>=0.0.94"= and first ="ruff>=0.17.6"= lines from
     =[project.optional-dependencies].dev= in =pyproject.toml= (lines 19-20), leaving
     ="ty>=0.0.113"= and ="ruff>=0.17.6"=.
   - Re-verify =make lock= / =requirements-dev.txt=.
   - Tags: :packaging: :cleanup:
+  - Done: the dev extra lists each tool once (=pip-tools=, =pytest=,
+    =pytest-cov=, =pytest-xdist=, =ruff>=0.17.6=, =ty>=0.0.113=); =make
+    lock= re-verified — requirements-dev.txt is unchanged except pytest
+    gains its =# via pytest-xdist= annotation.
 
-* TODO Derive DEFAULT_LOCK_FILE from tempfile.gettempdir() instead of /tmp
+* DONE Derive DEFAULT_LOCK_FILE from tempfile.gettempdir() instead of /tmp
   - In =pkit/wayback/client.py=, build =DEFAULT_LOCK_FILE= using
     =str(Path(tempfile.gettempdir()) / "spn2_submit.lock")= so desktop Linux stays =/tmp=...=
     while Termux automatically honors =$TMPDIR=.
   - Update =docs/wayback.org= and add a unit test covering =$TMPDIR=.
   - Tags: :wayback: :termux: :portability:
+  - Done: =_default_lock_file()= builds =Path(tempfile.gettempdir()) /
+    "spn2_submit.lock"= — desktop Linux keeps =/tmp/...=, Termux honors
+    =$TMPDIR=; docs/wayback.org documents =$TMPDIR/spn2_submit.lock= and
+    =test_default_lock_file_honors_tmpdir= pins the behavior.
 
 * WAITING Use native lazy import when minimum Python becomes 3.15
   - Wait until =requires-python = ">=3.15"= (dropping 3.13/3.14 from =pyproject.toml= and CI),
     then use PEP 810 native =lazy import= in =pkit/cli.py= so invoking one tool does not
     eagerly import all three.
   - Tags: :cli: :perf: :python315:
-    server).
