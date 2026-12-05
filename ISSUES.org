@@ -329,4 +329,118 @@ Plan for this when v1
     datasette is the boundary pkit does not own, so tests fake the spawn the
     same way the rclone binary is faked; the grants were verified by hand
     against 1.0a46 (insert 201, update 200, delete 200 through the running
+* TODO Remove Datasette packaging; keep pkit meta gui as a PATH launcher with plugins
+  - Remove =[project.optional-dependencies].gui= from =pyproject.toml= and delete
+    =requirements-gui.txt=.
+  - Remove =EXTRA=, =TERMUX=, =PIPFLAGS=, and =INJECTARGS= from =Makefile=; simplify
+    =docs/workflow.org= and =README.org= (back to zero deps, zero optional extras).
+  - Refactor =pkit/meta/gui.py=:
+    - Locate =datasette= via =shutil.which("datasette")= instead of =sys.executable -m datasette=.
+    - Remove =find_spec=, =importlib.metadata.version=, =_VERSION_RE=, and =_at_least= version
+      gating (separate venv means package metadata is not inspectable; fail cleanly if missing
+      or if =datasette= exits non-zero).
+    - Keep DB create/migrate first, =-s permissions.<action>.unauthenticated true= for row-level
+      writes, =--host=, and =--port=.
+    - Support =--plugins-dir= (CLI flag and =[meta] plugins_dir= / =PKIT_META_PLUGINS_DIR= via
+      =pkit.lib.config=), passing =--plugins-dir= to =datasette serve= when non-empty.
+  - Update =pkit/meta/cli.py=, =docs/meta.org=, =tests/unit/test_meta_gui.py=, and
+    =tests/unit/test_meta_cli.py=.
+  - Tags: :meta: :gui: :datasette: :packaging: :cleanup:
+
+* TODO Simplify HTTP transport to configurable worker_proxy only; move host handling to wayback
+  - =pkit/lib/http.py=:
+    - Remove =url_prefix= (=PKIT_HTTP_URL_PREFIX=, =[http] url_prefix=) and =host_map=
+      (=[http.hosts]=, =host_map==) completely from =HttpClient= and =_http_config()=.
+    - Make =[http] worker_proxy= / =PKIT_HTTP_WORKER_PROXY= the global default via
+      =pkit.lib.config= (=HttpClient(..., worker_proxy: str | None = None)=):
+      - =None= inherits =[http] worker_proxy=.
+      - non-empty string overrides it.
+      - =""= explicitly disables it for that client instance.
+    - Simplify =resolve_url()= to only apply =worker_proxy= (idempotent if already wrapped) and
+      simplify =_hop_headers()= to a pure same-host check (no =trusted= host set).
+  - Per-tool =worker_proxy= overrides (inherit global =[http] worker_proxy= when unset/empty):
+    - =pkit/wayback/client.py= & =cli.py=: keep =--worker-proxy=, =PKIT_WAYBACK_WORKER_PROXY=,
+      and =[wayback] worker_proxy= (plus =worker_proxy: str | None = None= on =WaybackClient=).
+      Empty/unset TOML/env passes =None= to =HttpClient= (inherits global =[http] worker_proxy=);
+      explicit =worker_proxy=""= / =--worker-proxy ""= opts out. Remove =--url-prefix= and
+      =host_map_for()=.
+    - =pkit/meta/config.py= & =pkit/meta/wikidata/client.py=: add optional =[meta] worker_proxy= /
+      =PKIT_META_WORKER_PROXY= (and =worker_proxy: str | None = None= on =WikidataSource=) with
+      the same =None= (inherit global) / override / =""= (opt out) behavior.
+  - Host handling in =wayback= and =archive=:
+    - =WaybackClient= reads =host= from =[wayback] host= / =PKIT_WAYBACK_HOST= / =--host= (default
+      =DEFAULT_HOST = "web.archive.org"=), builds API endpoints as =https://{self.host}{path}=,
+      and still returns canonical =BASE_URL= in =SaveResult.archive_url=.
+    - =WaybackBackend.list()= keeps canonical =wayback_client.BASE_URL= locations;
+      =WaybackBackend.fetch()= rewrites =BASE_URL= to =https://{self._client.host}= before
+      calling =self._http.download()= when =self._client.host != DEFAULT_HOST=, and shares
+      =self._client.worker_proxy=.
+  - Tests & docs:
+    - Update =tests/conftest.py= (=LocalServer=) to route requests wrapped by =worker_proxy=
+      (dispatch on unwrapped =?url== query target), and migrate
+      =tests/integration/test_save_flow.py=, =tests/e2e/test_cli_e2e.py=, =test_lib_http.py=,
+      =test_wayback_client.py=, =test_wayback_cli.py=, =test_archive_backends.py=.
+    - Update =README.org=, =docs/wayback.org=, =docs/meta.org=, and =docs/archive.org=.
+  - Tags: :http: :wayback: :meta: :archive: :simplify:
+
+* TODO Centralize all config and env reading through pkit.lib.config; drop config_path args
+  - Remove =config_path== parameter from all =pkit/archive/__init__.py= functions (=drop=,
+    =match=, =copy=, =verify=, =get=) and delete =_wayback_url(config_path)=.
+  - Route every config and environment lookup through =pkit.lib.config= (no raw =os.getenv= or
+    manual =data.get()= / =config.pick()= re-implementations inside tools):
+    - =pkit/lib/http.py=: use =config.resolve(config.load(), "http", {"worker_proxy": "", "downloader": "auto"})=.
+    - =pkit/archive/config.py= (or helper in =archive=): use =config.resolve(config.load(), "archive", {"wayback_url": ""})=.
+    - =pkit/wayback/client.py=: resolve =host=, =worker_proxy=, and IA credentials
+      (=INTERNET_ARCHIVE_ACCESS_KEY= / =INTERNET_ARCHIVE_SECRET_KEY=, with optional
+      =[wayback] access_key= / =secret_key= fallbacks) through =pkit.lib.config.pick= /
+      =resolve= instead of raw =os.getenv=.
+    - =pkit/meta/config.py=: include =plugins_dir= and =worker_proxy= alongside existing settings.
+  - Keep =config.load()= stateless (no global cache) so =$PKIT_CONFIG= / env overrides in tests
+    and scripts always take effect immediately.
+  - Update =docs/archive.org= (remove =config_path== mention) and tests.
+  - Tags: :config: :lib: :archive: :wayback: :meta: :cleanup:
+
+* TODO Clean up Wikidata mechanical engine vs declarative rules (keep Source for new sources)
+  - Keep =pkit/meta/source.py= (=Source=, =Plan=, =LinkRef=) and =load.py= intact for future
+    sources, while untangling Wikidata-specific rules from the fetching/extraction engine:
+    - Split pure Wikidata claim/datavalue/time/label decoding in =pkit/meta/wikidata/extract.py=
+      from language/title/i18n rules (=PRIMARY_LANGS=, =_LANG_TAGS=, =LANG_QIDS=, =work_title=,
+      =person_name=, =i18n_extra=).
+    - Move hardcoded PIDs (=P103=, =P407=, =P1476=, =P1559=) and =selected.model is Person=
+      knowledge out of =wikidata/client.py= / =extract.py= into declarative definitions in
+      =wikidata/plans.py= (pass properties or per-plan language hooks cleanly).
+    - Eliminate running =select_plan= and all field extractors twice per item across
+      =WikidataSource.fetch()= and =load._import_key()= (warm labels once, extract once).
+  - Tags: :meta: :wikidata: :refactor:
+
+* TODO Drive MetaDB.validate() from cls.unique
+  - Update =MetaDB.validate()= in =pkit/meta/db.py= to iterate over =cls.unique= for each model
+    in =stored_models()= instead of hardcoding =identifiers= and =files.sha256= SQL:
+    - Keep the cross-table =id= uniqueness check (and skip ="id"= in the per-table loop; check
+      scalar vs =array_fields= cleanly using =pkit.lib.sql=).
+    - Validate in =@record_model= that =cls.unique= contains only scalar or array fields.
+  - Set =File.unique = ("id", "slug", "sha256")= so =sha1=/=md5= stay non-unique lookup hashes
+    (matching =test_validate_reports_duplicate_sha256_but_not_sha1_or_md5= and =ArchiveDB.file_record=).
+  - Update =test_model_derives_unique_and_array_fields= in =tests/unit/test_meta_db.py=.
+  - Tags: :meta: :db: :cleanup:
+
+* TODO Fix duplicate dev dependencies in pyproject.toml
+  - Remove duplicate ="ty>=0.0.94"= and first ="ruff>=0.17.6"= lines from
+    =[project.optional-dependencies].dev= in =pyproject.toml= (lines 19-20), leaving
+    ="ty>=0.0.113"= and ="ruff>=0.17.6"=.
+  - Re-verify =make lock= / =requirements-dev.txt=.
+  - Tags: :packaging: :cleanup:
+
+* TODO Derive DEFAULT_LOCK_FILE from tempfile.gettempdir() instead of /tmp
+  - In =pkit/wayback/client.py=, build =DEFAULT_LOCK_FILE= using
+    =str(Path(tempfile.gettempdir()) / "spn2_submit.lock")= so desktop Linux stays =/tmp=...=
+    while Termux automatically honors =$TMPDIR=.
+  - Update =docs/wayback.org= and add a unit test covering =$TMPDIR=.
+  - Tags: :wayback: :termux: :portability:
+
+* WAITING Use native lazy import when minimum Python becomes 3.15
+  - Wait until =requires-python = ">=3.15"= (dropping 3.13/3.14 from =pyproject.toml= and CI),
+    then use PEP 810 native =lazy import= in =pkit/cli.py= so invoking one tool does not
+    eagerly import all three.
+  - Tags: :cli: :perf: :python315:
     server).
