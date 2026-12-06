@@ -105,6 +105,24 @@ def _prepare(record: Record | Mapping[str, Any]) -> Record:
     return parsed
 
 
+def _filters(cls: type[Record], where: Mapping[str, Any] | None) -> dict[str, list[Any]] | None:
+    """Validate and materialize where filters; None means nothing can match."""
+    if not where:
+        return {}
+    for key in where:
+        if _field_kind(cls, key) is None:
+            raise ValueError(f"not a queryable field on {type_name(cls)}: {key!r}")
+    filters: dict[str, list[Any]] = {}
+    for key, value in where.items():
+        if value is None:
+            raise ValueError(f"not a filter value: {value!r}")
+        items = _items(value)
+        if items is None:
+            return None
+        filters[key] = items
+    return filters
+
+
 def _payload_sql(cls: type[Record]) -> str:
     """SQL expression returning one row as a JSON payload, links included."""
     table = sql.quote(cls.table)
@@ -223,18 +241,9 @@ class MetaDB(Database):
         order_columns = ("id",) if column == "id" else (column, "id")
         direction = "DESC" if descending else "ASC"
 
-        filters: dict[str, list[Any]] = {}
-        if where:
-            for key in where:
-                if _field_kind(cls, key) is None:
-                    raise ValueError(f"not a queryable field on {type_name(cls)}: {key!r}")
-            for key, value in where.items():
-                if value is None:
-                    raise ValueError(f"not a filter value: {value!r}")
-                items = _items(value)
-                if items is None:
-                    return []
-                filters[key] = items
+        filters = _filters(cls, where)
+        if filters is None:
+            return []
 
         table = sql.quote(cls.table)
         clauses = [_condition(cls, key, items) for key, items in filters.items()]

@@ -20,6 +20,7 @@ from typing import cast
 
 from pkit.archive.cas import (
     Entry,
+    Hashes,
     abs_path,
     cas_path,
     find_cas,
@@ -357,6 +358,26 @@ def match(
     return MatchResult(matched=matched, unknown=unknown, no_hash=no_hash)
 
 
+def _copy_entries(root: Path, cas: Path, db: ArchiveDB) -> list[Entry]:
+    """Every present CAS link under root, named relative to the tree base."""
+    base = root if root.is_dir() and not root.is_symlink() else root.parent
+    entries: list[Entry] = []
+    for item in walk_files(root):
+        named = link_hash(item)
+        if named is None or not cas_path(cas, named).exists():
+            continue
+        record = db.load_file(f"sha256:{named}")
+        entries.append(
+            Entry(
+                path=item,
+                relpath=Path(os.path.relpath(item, base)).as_posix(),
+                size=record.size,
+                hashes=hashes_of(record),
+            )
+        )
+    return entries
+
+
 def copy(
     path: str | Path,
     remote: str,
@@ -371,23 +392,8 @@ def copy(
     """
     root = abs_path(path)
     cas = find_cas(root, cas_dir)
-    base = root if root.is_dir() and not root.is_symlink() else root.parent
     with ArchiveDB(db_path) as db:
-        entries: list[Entry] = []
-        for item in walk_files(root):
-            named = link_hash(item)
-            if named is None or not cas_path(cas, named).exists():
-                continue
-            record = db.load_file(f"sha256:{named}")
-            entries.append(
-                Entry(
-                    path=item,
-                    relpath=Path(os.path.relpath(item, base)).as_posix(),
-                    size=record.size,
-                    hashes=hashes_of(record),
-                )
-            )
-        registered: set[str] = set()
+        entries = _copy_entries(root, cas, db)
         with _backend(remote) as backend:
             present = {token for item in backend.list() for token in item.hashes}
             missing = [entry for entry in entries if not set(entry.hashes.identifiers) & present]
@@ -396,6 +402,7 @@ def copy(
                 for entry in missing
                 for token in entry.hashes.identifiers
             }
+            registered: set[str] = set()
             for item in backend.copy(root, missing):
                 ids = {wanted[token] for token in item.hashes if token in wanted}
                 for record_id in sorted(ids):
@@ -459,6 +466,107 @@ def verify(
     return tuple(results)
 
 
+def _get_wanted(path: str | Path, target: Path, *, is_tree: bool) -> list[tuple[Path, str]]:
+    """The (tree item, record id) pairs one get call restores."""
+    if not is_tree:
+        return [(target, _record_ids(path)[0])]
+    return [
+        (item, f"sha256:{named}")
+        for item in walk_files(target)
+        if (named := link_hash(item)) is not None
+    ]
+
+
+def _get_linkable(path: str | Path, target: Path, cas: Path, *, is_tree: bool) -> bool:
+    """Whether the target carries a tree link that get may repair."""
+    return is_tree or (
+        not is_hash(str(path).removeprefix("sha256:"))
+        and cas not in target.parents
+        and target != cas
+    )
+
+
+def _get_locations(record: File, remote: str | None, url: str, hashes: Hashes) -> list[str]:
+    """Recorded copies matching remote, or the remote's listing as fallback."""
+    candidates = [
+        location
+        for location in record.locations
+        if remote is None or selects(location, remote, url)
+    ]
+    if candidates or remote is None:
+        return candidates
+    with _backend(remote) as backend:
+        return [
+            entry.location
+            for entry in backend.list()
+            if set(entry.hashes) & set(hashes.identifiers)
+        ]
+
+
+def _local_result(
+    record_id: str, item: Path, obj: Path, *, linkable: bool, location: str = "local"
+) -> GetResult:
+    if linkable and (not item.exists() or item.is_symlink()):
+        make_link(item, obj)
+    return GetResult(record_id=record_id, location=location, path=str(obj))
+
+
+def _fetch_candidate(
+    location: str,
+    hashes: Hashes,
+    cas: Path,
+    progress: Callable[[Progress], None] | None,
+) -> bool:
+    """Download one location into the CAS; False when it does not verify."""
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / hashes.sha256
+        try:
+            with _backend(location) as backend:
+                backend.fetch(location, dest, progress=progress)
+        except TransientError:
+            raise
+        except ArchiveError:
+            return False
+        if not dest.exists() or hash_file(dest).sha256 != hashes.sha256:
+            return False
+        ingest(dest, cas, hashes)
+    return True
+
+
+def _restore(
+    record_id: str,
+    item: Path,
+    *,
+    cas: Path,
+    remote: str | None,
+    url: str,
+    linkable: bool,
+    db: ArchiveDB,
+    progress: Callable[[Progress], None] | None,
+) -> GetResult:
+    record = db.load_file(record_id)
+    hashes = hashes_of(record)
+    obj = cas_path(cas, hashes.sha256)
+    if obj.exists():
+        return _local_result(record_id, item, obj, linkable=linkable)
+
+    transient: TransientError | None = None
+    for location in _get_locations(record, remote, url, hashes):
+        try:
+            fetched = _fetch_candidate(location, hashes, cas, progress)
+        except TransientError as exc:
+            transient = exc
+            continue
+        if not fetched:
+            continue
+        db.register(record_id, [location])
+        db.commit()
+        return _local_result(record_id, item, obj, linkable=linkable, location=location)
+    if transient is not None:
+        raise transient
+    raise ArchiveError(f"no remote copy of {record_id} could be fetched and verified")
+
+
 def get(
     path: str | Path,
     remote: str | None = None,
@@ -478,70 +586,26 @@ def get(
     target = abs_path(path)
     cas = find_cas(target, cas_dir)
     is_tree = target.is_dir() and not target.is_symlink()
-    if is_tree:
-        wanted = [
-            (item, f"sha256:{named}")
-            for item in walk_files(target)
-            if (named := link_hash(item)) is not None
-        ]
-    else:
-        wanted = [(target, *_record_ids(path))]
+    wanted = _get_wanted(path, target, is_tree=is_tree)
     # ids and CAS paths have no tree link to repair; tree links and single
     # tree paths are re-pointed at the restored object
-    linkable = is_tree or (
-        not is_hash(str(path).removeprefix("sha256:"))
-        and cas not in target.parents
-        and target != cas
-    )
+    linkable = _get_linkable(path, target, cas, is_tree=is_tree)
     url = _wayback_url()
     results: list[GetResult] = []
     with ArchiveDB(db_path) as db:
         for item, record_id in wanted:
-            record = db.load_file(record_id)
-            hashes = hashes_of(record)
-            obj = cas_path(cas, hashes.sha256)
-            if obj.exists():
-                if linkable and (not item.exists() or item.is_symlink()):
-                    make_link(item, obj)
-                results.append(GetResult(record_id=record_id, location="local", path=str(obj)))
-                continue
-            candidates = [
-                location
-                for location in record.locations
-                if remote is None or selects(location, remote, url)
-            ]
-            if not candidates and remote is not None:
-                with _backend(remote) as backend:
-                    candidates = [
-                        entry.location
-                        for entry in backend.list()
-                        if set(entry.hashes) & set(hashes.identifiers)
-                    ]
-            transient: TransientError | None = None
-            for location in candidates:
-                with tempfile.TemporaryDirectory() as tmp:
-                    dest = Path(tmp) / hashes.sha256
-                    try:
-                        with _backend(location) as backend:
-                            backend.fetch(location, dest, progress=progress)
-                    except TransientError as exc:
-                        transient = exc
-                        continue
-                    except ArchiveError:
-                        continue
-                    if not dest.exists() or hash_file(dest).sha256 != hashes.sha256:
-                        continue
-                    ingest(dest, cas, hashes)
-                db.register(record_id, [location])
-                db.commit()
-                if linkable and (not item.exists() or item.is_symlink()):
-                    make_link(item, obj)
-                results.append(GetResult(record_id=record_id, location=location, path=str(obj)))
-                break
-            else:
-                if transient is not None:
-                    raise transient
-                raise ArchiveError(f"no remote copy of {record_id} could be fetched and verified")
+            results.append(
+                _restore(
+                    record_id,
+                    item,
+                    cas=cas,
+                    remote=remote,
+                    url=url,
+                    linkable=linkable,
+                    db=db,
+                    progress=progress,
+                )
+            )
     return tuple(results)
 
 

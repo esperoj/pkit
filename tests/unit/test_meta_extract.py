@@ -138,6 +138,34 @@ def test_claims_decode_every_datavalue_type():
     assert claims("P999")(view(raw)) == ["plain", "2001-02-03", "7", "mono"]
 
 
+@pytest.mark.parametrize(
+    ("dtype", "value"),
+    [
+        ("wikibase-entityid", "not-a-map"),
+        ("monolingualtext", "not-a-map"),
+        ("time", "not-a-map"),
+        ("quantity", "not-a-map"),
+        ("string", None),
+    ],
+)
+def test_claims_skip_wrongly_shaped_datavalues(dtype, value):
+    raw = {
+        "claims": {
+            "P999": [
+                {
+                    "mainsnak": {
+                        "snaktype": "value",
+                        "datavalue": {"type": dtype, "value": value},
+                    },
+                    "rank": "normal",
+                }
+            ]
+        }
+    }
+
+    assert claims("P999")(view(raw)) == []
+
+
 @pytest.mark.parametrize("lang", ["en", "fr"])
 def test_claims_lang_filter_keeps_only_that_language(lang):
     raw = {

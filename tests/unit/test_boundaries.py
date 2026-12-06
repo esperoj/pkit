@@ -39,6 +39,36 @@ def _prefix(name: str) -> str:
     return ".".join(parts[:2]) if parts[0] == "pkit" and len(parts) > 1 else parts[0]
 
 
+def _is_pkit(name: str) -> bool:
+    return name.split(".")[0] == "pkit"
+
+
+def _import_names(node: ast.Import) -> set[str]:
+    return {_prefix(alias.name) for alias in node.names if _is_pkit(alias.name)}
+
+
+def _relative_target(node: ast.ImportFrom, package_parts: tuple[str, ...]) -> str | None:
+    """The absolute module a relative import names."""
+    base = ["pkit", *package_parts]
+    if len(base) < node.level:
+        return None  # climbs past pkit: broken at import time anyway
+    for _ in range(node.level - 1):
+        base.pop()
+    if node.module:
+        return ".".join([*base, node.module])
+    return ".".join(base)
+
+
+def _from_names(node: ast.ImportFrom, package_parts: tuple[str, ...]) -> set[str]:
+    target = node.module if not node.level else _relative_target(node, package_parts)
+    if target is None or not _is_pkit(target):
+        return set()
+    found = {_prefix(target)}
+    if target == "pkit":
+        found.update(_prefix(f"pkit.{alias.name}") for alias in node.names)
+    return found
+
+
 def _pkit_imports(module: ast.Module, package_parts: tuple[str, ...]) -> set[str]:
     """Every pkit import in one parsed module, as prefixes.
 
@@ -49,27 +79,9 @@ def _pkit_imports(module: ast.Module, package_parts: tuple[str, ...]) -> set[str
     found: set[str] = set()
     for node in ast.walk(module):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.split(".")[0] == "pkit":
-                    found.add(_prefix(alias.name))
+            found |= _import_names(node)
         elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                # One dot is the module's own package; each extra dot climbs.
-                base = ["pkit", *package_parts]
-                if len(base) < node.level:
-                    continue  # climbs past pkit: broken at import time anyway
-                for _ in range(node.level - 1):
-                    base.pop()
-                target = ".".join([*base, node.module]) if node.module else ".".join(base)
-                found.add(_prefix(target))
-                if target == "pkit":
-                    for alias in node.names:  # from .. import archive, meta, ...
-                        found.add(_prefix(f"pkit.{alias.name}"))
-            elif node.module and node.module.split(".")[0] == "pkit":
-                found.add(_prefix(node.module))
-                if node.module == "pkit":
-                    for alias in node.names:  # from pkit import archive, meta, ...
-                        found.add(_prefix(f"pkit.{alias.name}"))
+            found |= _from_names(node, package_parts)
     return found
 
 

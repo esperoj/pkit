@@ -16,7 +16,7 @@ from pkit.meta import config
 from pkit.meta.db import MetaDB
 from pkit.meta.models import Record, new_id, type_name
 from pkit.meta.serialize import from_dict
-from pkit.meta.source import Prepared, Source, select_plan
+from pkit.meta.source import Plan, Prepared, Source, select_plan
 from pkit.meta.wikidata import WikidataSource
 
 __all__ = ["SOURCES", "VALID_LANGS", "load"]
@@ -88,6 +88,38 @@ def _merge_extra(existing: Mapping[str, Any], incoming: Mapping[str, Any]) -> di
     return merged
 
 
+def _merge_lists(
+    existing: Record | None,
+    values: Mapping[str, Any],
+    names: Sequence[str],
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for name in names:
+        if name in {"identifiers", "extra"}:
+            continue
+        prev = getattr(existing, name) if existing is not None else None
+        curr = values.get(name)
+        merged[name] = _dedupe([*(prev or ()), *(curr or ())])
+    return merged
+
+
+def _merge_scalars(
+    existing: Record | None,
+    values: Mapping[str, Any],
+    names: Sequence[str],
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    for name in names:
+        prev = getattr(existing, name) if existing is not None else None
+        curr = values.get(name)
+        # 0 is the empty value of int scalars (duration), like "" for str.
+        if curr not in (None, "", 0):
+            merged[name] = curr
+        elif prev is not None:
+            merged[name] = prev
+    return merged
+
+
 def _merge_record(
     model: type[Record],
     record_id: str,
@@ -109,23 +141,8 @@ def _merge_record(
     payload["extra"] = _merge_extra(existing_extra, incoming_extra)
 
     link_keys = {link.key for link in model.links}
-
-    for name in (*model.json_fields, *link_keys):
-        if name in {"identifiers", "extra"}:
-            continue
-        prev = getattr(existing, name) if existing is not None else None
-        curr = values.get(name)
-        payload[name] = _dedupe([*(prev or ()), *(curr or ())])
-
-    for name in model.scalar_fields:
-        prev = getattr(existing, name) if existing is not None else None
-        curr = values.get(name)
-        # 0 is the empty value of int scalars (duration), like "" for str.
-        if curr not in (None, "", 0):
-            payload[name] = curr
-        elif prev is not None:
-            payload[name] = prev
-
+    payload.update(_merge_lists(existing, values, (*model.json_fields, *link_keys)))
+    payload.update(_merge_scalars(existing, values, model.scalar_fields))
     return from_dict(payload)
 
 
@@ -144,19 +161,16 @@ def _load_source(
 
     with closing(factory()) as src, MetaDB(db_path) as db:
 
-        def _import_key(key: str, *, expected: type[Record] | None = None) -> str | None:
-            nonlocal imported
-            if key in resolved:
-                return resolved[key]
-            if key in visiting:
-                return provisional.get(key)
-            if not refresh:
-                existing = db.find_one(expected, where={"identifiers": f"{src.name}:{key}"})
-                if existing is not None:
-                    resolved[key] = existing.id
-                    return existing.id
-            visiting.add(key)
+        def _existing(key: str, model: type[Record] | None) -> Record | None:
+            """The stored record for a source key, unless refreshing."""
+            if refresh:
+                return None
+            return db.find_one(model, where={"identifiers": f"{src.name}:{key}"})
 
+        def _fetch_plan(
+            key: str, expected: type[Record] | None
+        ) -> tuple[Any, Plan, Prepared | None] | None:
+            """Fetch one item and select its plan, or None when unshapable."""
             item = src.fetch(key, expected=expected, lang=lang)
             if item is None:
                 visiting.discard(key)
@@ -173,33 +187,67 @@ def _load_source(
                 if expected is None:
                     raise ValueError(f"unsupported {src.name} item {key!r}")
                 return None
+            return item, plan, prepared
 
+        def _canonical_key(key: str, item: Any, plan: Plan, prepared: Prepared | None) -> str:
             if prepared is not None:
-                canon_key = str(prepared.key or key) or key
+                value = prepared.key
             else:
-                canon_key = str(plan.key(item) if plan.key is not None else key) or key
+                value = plan.key(item) if plan.key is not None else key
+            return str(value or key) or key
+
+        def _resolve_alias(
+            key: str, canon_key: str, model: type[Record]
+        ) -> tuple[bool, str | None]:
+            """A record id when this key redirects to one already known."""
             if canon_key in resolved:
                 visiting.discard(key)
                 resolved[key] = resolved[canon_key]
-                return resolved[canon_key]
+                return True, resolved[canon_key]
             if canon_key != key and canon_key in visiting:
                 visiting.discard(key)
-                return provisional.get(canon_key)
-            if not refresh and canon_key != key:
-                existing = db.find_one(plan.model, where={"identifiers": f"{src.name}:{canon_key}"})
-                if existing is not None:
-                    visiting.discard(key)
-                    resolved[key] = existing.id
-                    resolved[canon_key] = existing.id
-                    return existing.id
+                return True, provisional.get(canon_key)
+            existing = _existing(canon_key, model) if canon_key != key else None
+            if existing is None:
+                return False, None
+            visiting.discard(key)
+            resolved[key] = existing.id
+            resolved[canon_key] = existing.id
+            return True, existing.id
+
+        def _extract_values(
+            item: Any, plan: Plan, prepared: Prepared | None
+        ) -> tuple[dict[str, Any], Any]:
+            if prepared is not None:
+                return dict(prepared.fields), prepared.links
+            values = {name: extractor(item) for name, extractor in plan.fields.items()}
+            link_keys = {name: ref.extract(item) for name, ref in plan.links.items()}
+            return values, link_keys
+
+        def _import_key(key: str, *, expected: type[Record] | None = None) -> str | None:
+            nonlocal imported
+            if key in resolved:
+                return resolved[key]
+            if key in visiting:
+                return provisional.get(key)
+            existing = _existing(key, expected)
+            if existing is not None:
+                resolved[key] = existing.id
+                return existing.id
+            visiting.add(key)
+
+            loaded = _fetch_plan(key, expected)
+            if loaded is None:
+                return None
+            item, plan, prepared = loaded
+
+            canon_key = _canonical_key(key, item, plan, prepared)
+            handled, record_id = _resolve_alias(key, canon_key, plan.model)
+            if handled:
+                return record_id
             visiting.add(canon_key)
 
-            if prepared is not None:
-                values = dict(prepared.fields)
-                link_keys = prepared.links
-            else:
-                values = {name: extractor(item) for name, extractor in plan.fields.items()}
-                link_keys = {name: ref.extract(item) for name, ref in plan.links.items()}
+            values, link_keys = _extract_values(item, plan, prepared)
             canonical_id = f"{src.name}:{canon_key}"
             tokens = [canonical_id, *(values.get("identifiers") or ())]
             # Deduplication keys on the model's identifiers: the canonical
@@ -219,8 +267,7 @@ def _load_source(
                         child_ids.append(child_id)
                 values[link_field] = child_ids
 
-            record = _merge_record(plan.model, record_id, canonical_id, existing, values)
-            saved = db.put(record)
+            saved = db.put(_merge_record(plan.model, record_id, canonical_id, existing, values))
 
             visiting.discard(key)
             visiting.discard(canon_key)

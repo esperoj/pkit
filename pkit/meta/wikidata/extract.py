@@ -146,6 +146,22 @@ def entity_lang_code(entity: dict[str, Any]) -> str:
     return ""
 
 
+def _decode_entity_id(view: EntityView, value: Any, item_lang: str | None) -> str:
+    if not isinstance(value, dict):
+        return ""
+    if value.get("entity-type", "item") != "item" or not value.get("id"):
+        return ""
+    return view.label(str(value["id"]), lang=item_lang or view.lang)
+
+
+def _decode_monolingual(value: Any, mono_lang: str | None) -> str:
+    if not isinstance(value, dict):
+        return ""
+    if mono_lang is not None and not matches_lang(str(value.get("language") or ""), mono_lang):
+        return ""
+    return str(value.get("text") or "")
+
+
 def _decode_value(
     view: EntityView,
     dtype: str,
@@ -154,20 +170,18 @@ def _decode_value(
     item_lang: str | None = None,
     mono_lang: str | None = None,
 ) -> str:
-    if dtype == "wikibase-entityid" and isinstance(value, dict):
-        if value.get("entity-type", "item") == "item" and value.get("id"):
-            return view.label(str(value["id"]), lang=item_lang or view.lang)
-        return ""
-    if dtype == "monolingualtext" and isinstance(value, dict):
-        if mono_lang is not None and not matches_lang(str(value.get("language") or ""), mono_lang):
+    if dtype == "wikibase-entityid":
+        return _decode_entity_id(view, value, item_lang)
+    if dtype == "monolingualtext":
+        return _decode_monolingual(value, mono_lang)
+    if dtype == "time":
+        return _format_time(value) if isinstance(value, dict) else ""
+    if dtype == "quantity":
+        if not isinstance(value, dict):
             return ""
-        return str(value.get("text") or "")
-    if dtype == "time" and isinstance(value, dict):
-        return _format_time(value)
-    if dtype == "quantity" and isinstance(value, dict):
         return str(value.get("amount") or "").lstrip("+")
-    if dtype == "string" and value is not None:
-        return str(value)
+    if dtype == "string":
+        return "" if value is None else str(value)
     return ""
 
 
