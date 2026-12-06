@@ -19,7 +19,11 @@ from pkit.lib import shell
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 BASH = shutil.which("bash") or "/bin/bash"
-ALL_SCRIPTS = ("archive-pack",)
+ALL_SCRIPTS = ("archive-pack", "batch-run")
+needs_parallel = pytest.mark.skipif(
+    shutil.which("parallel") is None,
+    reason="GNU parallel not installed",
+)
 needs_zip = pytest.mark.skipif(
     shutil.which("zip") is None or shutil.which("unzip") is None,
     reason="zip / unzip not installed",
@@ -45,7 +49,7 @@ printf 'stub-ciphertext\\n' > "$out"
 """
 
 
-def run_script(script, *args, path=None, cwd=None, env=None):
+def run_script(script, *args, path=None, cwd=None, env=None, input=None):
     """Spawn one script under test: raw subprocess, because env, cwd and the
     return code (not an exception) are the point here. Every other tool
     call in this file goes through pkit.lib.shell."""
@@ -58,7 +62,8 @@ def run_script(script, *args, path=None, cwd=None, env=None):
         [BASH, str(SCRIPTS / script), *args],
         check=False,
         capture_output=True,
-        text=True,
+        input=input,
+        text=not isinstance(input, bytes),
         env=run_env,
         cwd=None if cwd is None else str(cwd),
     )
@@ -589,3 +594,392 @@ class TestArchivePackEncryption:
             "book/words.txt",
         ]
         assert (dest / "book" / "random.bin").read_bytes() == (source / "random.bin").read_bytes()
+
+
+# --- batch-run ---------------------------------------------------------------
+
+PARALLEL_STUB = """
+args_log="$PARALLEL_STUB_ARGS"
+printf '%s\n' "$@" > "$args_log"
+joblog="" arg_file="" nul=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --joblog) joblog=$2; shift 2 ;;
+    --arg-file) arg_file=$2; shift 2 ;;
+    -0) nul=1; shift ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$PARALLEL_STUB_ITEMS" ]; then
+  if [ "$nul" -eq 1 ]; then
+    tr '\0' '\n' < "$arg_file" > "$PARALLEL_STUB_ITEMS"
+  else
+    cp "$arg_file" "$PARALLEL_STUB_ITEMS"
+  fi
+fi
+if [ "${PARALLEL_STUB_EXIT:-0}" -eq 255 ]; then
+  exit 255
+fi
+if [ ! -f "$joblog" ]; then
+  printf 'Seq\tHost\tStarttime\tJobRuntime\tSend\tReceive\tExitval\tSignal\tCommand\n' > "$joblog"
+fi
+fail_item="${PARALLEL_STUB_FAIL_ITEM:-}"
+seq=1
+emit_row() {
+  local item="$1" code=0
+  if [ -n "$fail_item" ] && [ "$item" = "$fail_item" ]; then code=1; fi
+  printf '%d\t:\t0\t0\t0\t0\t%d\t0\tcmd %s\n' "$seq" "$code" "$item" >> "$joblog"
+  seq=$((seq + 1))
+}
+if [ "$nul" -eq 1 ]; then
+  while IFS= read -r -d '' item; do emit_row "$item"; done < "$arg_file"
+else
+  while IFS= read -r item || [ -n "$item" ]; do
+    [ -n "$item" ] || continue
+    emit_row "$item"
+  done < "$arg_file"
+fi
+exit "${PARALLEL_STUB_EXIT:-0}"
+"""
+
+
+class TestBatchRunValidation:
+    @pytest.mark.parametrize("flag", ["-h", "--help"])
+    def test_help_exits_zero(self, flag):
+        res = run_script("batch-run", flag)
+        assert res.returncode == 0
+        assert "Usage:" in res.stdout
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ("--log",),
+            ("--log", "--", "echo"),
+            ("--jobs",),
+            ("--jobs", "0", "--", "echo"),
+            ("--jobs", "abc", "--", "echo"),
+            ("--delay",),
+            ("--delay", "-1", "--", "echo"),
+            ("--shard",),
+            ("--shard", "0", "--", "echo"),
+            ("--shard", "4/3", "--", "echo"),
+            ("--shard", "1/0", "--", "echo"),
+            ("--unknown", "--", "echo"),
+            ("positional", "--", "echo"),
+            ("--",),
+        ],
+    )
+    def test_bad_arguments_exit_2(self, args):
+        res = run_script("batch-run", *args)
+        assert res.returncode == 2
+        assert "batch-run:" in res.stderr
+
+    def test_missing_parallel_exits_2(self, tmp_path):
+        path = restricted_path(tmp_path)
+        res = run_script("batch-run", "--", "echo", path=path, input="a\n")
+        assert res.returncode == 2
+        assert "missing required tool: GNU parallel" in res.stderr
+
+
+class TestBatchRunStubbed:
+    def _env(self, tmp_path: Path, **extra: str) -> dict[str, str]:
+        return {
+            "PARALLEL_STUB_ARGS": str(tmp_path / "args.txt"),
+            "PARALLEL_STUB_ITEMS": str(tmp_path / "items.txt"),
+            **extra,
+        }
+
+    def test_default_log_and_options_passed_to_parallel(self, tmp_path):
+        path = restricted_path(
+            tmp_path,
+            "sha256sum",
+            "cut",
+            "mktemp",
+            "cat",
+            "cmp",
+            "tr",
+            "grep",
+            "wc",
+            "mkdir",
+            "rm",
+            "tail",
+            "awk",
+        )
+        stub_tool(tmp_path, "parallel", PARALLEL_STUB)
+        res = run_script(
+            "batch-run",
+            "--jobs",
+            "2",
+            "--delay",
+            "1.5",
+            "--",
+            "echo",
+            "{}",
+            cwd=tmp_path,
+            path=path,
+            env=self._env(tmp_path),
+            input="one\n\ntwo\n",
+        )
+        assert res.returncode == 0, res.stderr
+        assert "2 items: 2 ok, 0 failed, 0 skipped" in res.stderr
+        args = (tmp_path / "args.txt").read_text(encoding="utf-8").splitlines()
+        assert "--jobs" in args and args[args.index("--jobs") + 1] == "2"
+        assert "--delay" in args and args[args.index("--delay") + 1] == "1.5"
+        assert "-0" not in args
+        assert (tmp_path / "items.txt").read_text(encoding="utf-8").splitlines() == ["one", "two"]
+        assert list((tmp_path / "logs").glob("batch-*.tsv"))
+
+    def test_nul_separated_input_passes_dash_zero(self, tmp_path):
+        path = restricted_path(
+            tmp_path,
+            "mktemp",
+            "cat",
+            "cmp",
+            "tr",
+            "od",
+            "wc",
+            "mkdir",
+            "rm",
+            "tail",
+            "awk",
+        )
+        stub_tool(tmp_path, "parallel", PARALLEL_STUB)
+        log = tmp_path / "custom.tsv"
+        res = run_script(
+            "batch-run",
+            "--log",
+            str(log),
+            "--",
+            "echo",
+            "{}",
+            cwd=tmp_path,
+            path=path,
+            env=self._env(tmp_path),
+            input=b"dir/a b\0dir/c",
+        )
+        assert res.returncode == 0, res.stderr
+        assert "2 items: 2 ok, 0 failed, 0 skipped" in res.stderr
+        args = (tmp_path / "args.txt").read_text(encoding="utf-8").splitlines()
+        assert "-0" in args
+        assert (tmp_path / "items.txt").read_text(encoding="utf-8").splitlines() == [
+            "dir/a b",
+            "dir/c",
+        ]
+
+    def test_fresh_and_resume_failed_flags(self, tmp_path):
+        path = restricted_path(
+            tmp_path,
+            "mktemp",
+            "cat",
+            "cmp",
+            "tr",
+            "grep",
+            "wc",
+            "mkdir",
+            "rm",
+            "tail",
+            "awk",
+        )
+        stub_tool(tmp_path, "parallel", PARALLEL_STUB)
+        log = tmp_path / "run.tsv"
+        log.write_text("stale\n", encoding="utf-8")
+
+        res = run_script(
+            "batch-run",
+            "--log",
+            str(log),
+            "--",
+            "echo",
+            cwd=tmp_path,
+            path=path,
+            env=self._env(tmp_path),
+            input="a\n",
+        )
+        assert res.returncode == 0
+        assert "--resume-failed" in (tmp_path / "args.txt").read_text(encoding="utf-8").splitlines()
+
+        res2 = run_script(
+            "batch-run",
+            "--log",
+            str(log),
+            "--fresh",
+            "--",
+            "echo",
+            cwd=tmp_path,
+            path=path,
+            env=self._env(tmp_path),
+            input="a\n",
+        )
+        assert res2.returncode == 0
+        assert "--resume-failed" not in (tmp_path / "args.txt").read_text(encoding="utf-8").splitlines()
+
+    def test_shard_partitions_items_disjointly_and_exhaustively(self, tmp_path):
+        path = restricted_path(
+            tmp_path,
+            "cksum",
+            "mktemp",
+            "cat",
+            "cmp",
+            "tr",
+            "grep",
+            "wc",
+            "mkdir",
+            "rm",
+            "tail",
+            "awk",
+        )
+        stub_tool(tmp_path, "parallel", PARALLEL_STUB)
+        universe = [f"item-{i}" for i in range(20)]
+        seen: list[str] = []
+        for shard in ("1/3", "2/3", "3/3"):
+            res = run_script(
+                "batch-run",
+                "--log",
+                str(tmp_path / f"s{shard[0]}.tsv"),
+                "--shard",
+                shard,
+                "--",
+                "echo",
+                cwd=tmp_path,
+                path=path,
+                env=self._env(tmp_path),
+                input="\n".join(universe) + "\n",
+            )
+            assert res.returncode == 0, res.stderr
+            seen.extend((tmp_path / "items.txt").read_text(encoding="utf-8").splitlines())
+        assert sorted(seen) == sorted(universe)
+        assert len(seen) == len(universe)
+
+    def test_failed_job_exits_1_and_parallel_255_exits_2(self, tmp_path):
+        path = restricted_path(
+            tmp_path,
+            "mktemp",
+            "cat",
+            "cmp",
+            "tr",
+            "grep",
+            "wc",
+            "mkdir",
+            "rm",
+            "tail",
+            "awk",
+        )
+        stub_tool(tmp_path, "parallel", PARALLEL_STUB)
+        log = tmp_path / "fail.tsv"
+        res = run_script(
+            "batch-run",
+            "--log",
+            str(log),
+            "--",
+            "echo",
+            cwd=tmp_path,
+            path=path,
+            env=self._env(tmp_path, PARALLEL_STUB_FAIL_ITEM="bad", PARALLEL_STUB_EXIT="1"),
+            input="good\nbad\n",
+        )
+        assert res.returncode == 1
+        assert "1 ok, 1 failed" in res.stderr
+        assert "cmd bad" in res.stderr
+
+        res255 = run_script(
+            "batch-run",
+            "--log",
+            str(tmp_path / "p255.tsv"),
+            "--",
+            "echo",
+            cwd=tmp_path,
+            path=path,
+            env=self._env(tmp_path, PARALLEL_STUB_EXIT="255"),
+            input="good\n",
+        )
+        assert res255.returncode == 2
+        assert "exit 255" in res255.stderr
+
+
+@needs_parallel
+class TestBatchRunReal:
+    def test_resume_skips_succeeded_and_retries_failed(self, tmp_path):
+        log = tmp_path / "real.tsv"
+        marker = tmp_path / "count.txt"
+        cmd = f'echo "{{}}" >> "{marker}"; [ "{{}}" != "b" ]'
+        res = run_script(
+            "batch-run",
+            "--log",
+            str(log),
+            "--jobs",
+            "1",
+            "--",
+            cmd,
+            cwd=tmp_path,
+            input="a\nb\n",
+        )
+        assert res.returncode == 1
+        assert marker.read_text(encoding="utf-8").splitlines() == ["a", "b"]
+
+        marker.write_text("", encoding="utf-8")
+        res2 = run_script(
+            "batch-run",
+            "--log",
+            str(log),
+            "--jobs",
+            "1",
+            "--",
+            "true",
+            cwd=tmp_path,
+            input="a\nb\n",
+        )
+        assert res2.returncode == 0
+
+
+# --- meta-gui ----------------------------------------------------------------
+
+
+class TestMetaGui:
+    def test_meta_gui_is_executable(self):
+        assert SCRIPTS.joinpath("meta-gui").stat().st_mode & 0o111
+
+    def test_missing_datasette_exits_2(self, tmp_path):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("meta_gui", SCRIPTS / "meta-gui")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        old_which = shutil.which
+        try:
+            mod.shutil.which = lambda name: None  # type: ignore[assignment]
+            assert mod.main(["--db-path", str(tmp_path / "m.db")]) == 2
+        finally:
+            mod.shutil.which = old_which
+
+    def test_execs_datasette_with_write_permissions(self, tmp_path, monkeypatch):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("meta_gui", SCRIPTS / "meta-gui")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        called: dict[str, object] = {}
+        monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/datasette")
+        monkeypatch.setattr(
+            mod.os,
+            "execvp",
+            lambda file, argv: called.update({"file": file, "argv": argv}),
+        )
+        db_file = tmp_path / "meta.db"
+        rc = mod.main(["--db-path", str(db_file), "--host", "127.0.0.2", "--port", "9001"])
+
+        assert rc == 0
+        assert db_file.is_file()
+        assert called["file"] == "datasette"
+        argv = called["argv"]
+        assert isinstance(argv, list)
+        assert argv[:2] == ["datasette", "serve"]
+        assert "--host" in argv and argv[argv.index("--host") + 1] == "127.0.0.2"
+        assert "--port" in argv and argv[argv.index("--port") + 1] == "9001"
+        assert str(db_file) in argv
+        for action in ("insert-row", "update-row", "delete-row", "execute-write-sql"):
+            assert f"permissions.{action}.unauthenticated" in argv

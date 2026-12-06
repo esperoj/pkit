@@ -5,10 +5,10 @@ One package, four liftable parts, one direction of dependencies:
     lib       kernel: imports stdlib and pkit.version only
     wayback   standalone SDK: lib (+ pkit.version)
     meta      records data layer: lib (+ pkit.version)
-    archive   CAS + location log: lib, wayback and meta (+ pkit.version)
+    archive   CAS + .pkit/manifest.json: lib and wayback (+ pkit.version)
 
 No tool imports a peer except archive, the top composer, reaching down to
-meta (the records database holds the location log) and wayback (captures
+wayback (captures
 and CDX listings go through its client) — and nothing imports upward.
 Keeping imports inside these rules is what makes each part independently
 liftable out of pkit — the README's layering section is this test in prose.
@@ -26,7 +26,7 @@ ALLOWED = {
     "lib": frozenset({"pkit.version"}),
     "meta": frozenset({"pkit.version", "pkit.lib"}),
     "wayback": frozenset({"pkit.version", "pkit.lib"}),
-    "archive": frozenset({"pkit.version", "pkit.lib", "pkit.meta", "pkit.wayback"}),
+    "archive": frozenset({"pkit.version", "pkit.lib", "pkit.wayback"}),
     "": frozenset({"pkit.version"}),  # pkit/ root modules other than the wiring
 }
 # The BusyBox dispatcher and module entry points wire everything together.

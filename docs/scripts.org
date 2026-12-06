@@ -1,15 +1,14 @@
 #+title: pkit workflow scripts
 
-Project-level helpers that are specific to pkit and its archive artifacts.
-General workflow tools live in the system repo's ~bin~ module instead —
-~batch-run~ moved there because every project needs the same loop, not
-just pkit. One install (~make base~) puts it on ~PATH~ everywhere.
+Thin project-level glue scripts combining ~pkit~ with external commands.
 
 * Scripts
 
-| Script          | Purpose                                                          |
-|-----------------+------------------------------------------------------------------|
-| ~archive-pack~  | Normalize a file or folder into artifact(s): zip, age, chunks    |
+| Script         | Purpose                                                          |
+|----------------+------------------------------------------------------------------|
+| ~archive-pack~ | Normalize a file or folder into artifact(s): zip, age, chunks    |
+| ~meta-gui~     | Open the ~pkit meta~ SQLite database in Datasette (writable)     |
+| ~batch-run~    | Resumable, shardable batch runner over stdin lines               |
 
 ** archive-pack
 
@@ -45,13 +44,28 @@ of it instead. Options: ~-o FILE~ (artifact name; an explicit ~-o~ with
 nothing to create is an error), ~-s~ / ~-S~, ~-l 0..9~ (default 9),
 ~-V~ skip the checks, ~-h~.
 
-* General workflow tools
+** meta-gui
 
-~batch-run~ — the resumable, shardable batch engine behind the archive
-sweeps in [[file:archive.org][docs/archive.org]] — now lives in the system repo's
-~modules/bin~ module and is stowed to =~/.local/bin~ by ~make base~.
-Its joblog, retry, resume and sharding contract is documented in the
-system README.
+#+begin_src sh
+scripts/meta-gui [--host H] [--port P] [--plugins-dir D]
+#+end_src
+
+Migrates the ~pkit meta~ database (via ~pkit.meta.db.MetaDB~) and opens
+it in [[https://datasette.io][datasette]], an external command installed separately on ~PATH~
+(never imported by ~pkit~). Local requests on ~127.0.0.1~ (default port
+~8001~) are granted row-level write permissions (~insert-row~,
+~update-row~, ~delete-row~, ~execute-write-sql~) while schema edits stay
+disabled so migrations remain authoritative. Run ~pkit meta dump~ after
+editing to sync the JSON repo.
+
+** batch-run
+
+#+begin_src sh
+scripts/batch-run [--shard K/N | --shard K] [--delay S] [--log FILE] -- COMMAND
+#+end_src
+
+Resumable, shardable batch engine backed by GNU ~parallel~. (Also kept
+externally in the user's system repo ~bin/~ module.)
 
 * External tools
 
@@ -60,8 +74,9 @@ system README.
 | ~zip~, ~unzip~  | ~archive-pack~              | always / when verifying |
 | ~age~           | ~archive-pack~              | only with ~-r~ / ~-p~   |
 | ~split~, ~stat~ | ~archive-pack~              | only with a chunk size  |
+| ~datasette~     | ~meta-gui~                  | when running ~meta-gui~ |
+| ~parallel~      | ~batch-run~                 | when running ~batch-run~ |
 | ~pkit~          | the archive sweeps          | on ~PATH~ (~make install~) |
 
 GNU ~coreutils~ is assumed (Termux and Linux ship it; on macOS install
-~coreutils~). ~batch-run~ additionally needs GNU ~parallel~, which the
-system's ~base~ profile installs.
+~coreutils~).

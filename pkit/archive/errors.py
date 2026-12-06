@@ -1,19 +1,13 @@
-"""Archive SDK exceptions.
+"""Archive SDK exceptions."""
 
-TransientError is separate because verify must never treat a network hiccup
-as proof that a remote copy is gone.
-"""
+from pkit.lib import PkitError, TransientError
 
 __all__ = ["ArchiveError", "InputError", "TransientError"]
 
 
-class ArchiveError(Exception):
+class ArchiveError(PkitError):
     """Base archive error."""
 
 
-class InputError(ArchiveError):
+class InputError(ArchiveError, ValueError):
     """Invalid input or missing local prerequisite; the caller can fix it."""
-
-
-class TransientError(ArchiveError):
-    """Temporary failure; retrying later is safe."""

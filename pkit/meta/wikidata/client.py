@@ -2,14 +2,15 @@
 
 import re
 from collections.abc import Sequence
+from contextlib import closing
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from pkit.lib import Closeable
+from pkit.lib import config
 from pkit.lib.http import HttpClient
 from pkit.meta import config as meta_config
 from pkit.meta.models import Record
-from pkit.meta.source import Prepared, select_plan
+from pkit.meta.source import Fetched
 from pkit.meta.wikidata.extract import (
     EntityView,
     entity_lang_code,
@@ -17,7 +18,7 @@ from pkit.meta.wikidata.extract import (
     text_map,
 )
 from pkit.meta.wikidata.language import LANG_QIDS, choose_lang, detect_orig_lang
-from pkit.meta.wikidata.plans import PLANS, WikidataPlan
+from pkit.meta.wikidata.plans import PLANS, WikidataPlan, select_plan
 from pkit.version import get_version
 
 __all__ = ["API_URL", "WikidataSource"]
@@ -47,7 +48,7 @@ def _parse_qid(url: str) -> str | None:
     return match.group(1).upper() if match else None
 
 
-class WikidataSource(Closeable):
+class WikidataSource:
     """Fetch Wikidata items via wbgetentities and batch-resolve referenced labels."""
 
     name: str = "wikidata"
@@ -61,7 +62,6 @@ class WikidataSource(Closeable):
         worker_proxy: str | None = None,
     ) -> None:
         self._http = http
-        self._owns_http = http is None
         self._timeout = timeout
         self._worker_proxy = worker_proxy
         self._entities: dict[str, dict[str, Any]] = {}
@@ -70,10 +70,12 @@ class WikidataSource(Closeable):
 
     def _client(self) -> HttpClient:
         if self._http is None:
-            proxy = self._worker_proxy
-            if proxy is None:
-                # Empty/unset [meta] worker_proxy inherits [http] through None.
-                proxy = meta_config.load().worker_proxy or None
+            global_proxy = config.resolve(config.load(), "http", {"worker_proxy": ""})[
+                "worker_proxy"
+            ]
+            proxy = config.resolve_worker_proxy(
+                self._worker_proxy, meta_config.load().worker_proxy, global_proxy
+            )
             self._http = HttpClient(
                 timeout=self._timeout,
                 headers={
@@ -84,10 +86,6 @@ class WikidataSource(Closeable):
             )
         return self._http
 
-    def close(self) -> None:
-        if self._owns_http and self._http is not None:
-            self._http.close()
-
     def match(self, url: str) -> str | None:
         return _parse_qid(url)
 
@@ -96,18 +94,20 @@ class WikidataSource(Closeable):
         client = self._client()
         for start in range(0, len(ids), _BATCH_SIZE):
             batch = ids[start : start + _BATCH_SIZE]
-            resp = client.request(
-                "GET",
-                API_URL,
-                params={
-                    "action": "wbgetentities",
-                    "ids": "|".join(batch),
-                    "props": props,
-                    "redirects": "yes",
-                    "format": "json",
-                },
-            )
-            data = resp.json()
+            with closing(
+                client.request(
+                    "GET",
+                    API_URL,
+                    params={
+                        "action": "wbgetentities",
+                        "ids": "|".join(batch),
+                        "props": props,
+                        "redirects": "yes",
+                        "format": "json",
+                    },
+                )
+            ) as resp:
+                data = resp.json()
             if not isinstance(data, dict):
                 raise TypeError("Wikidata returned invalid JSON")
             if "error" in data:
@@ -172,14 +172,16 @@ class WikidataSource(Closeable):
         *,
         expected: type[Record] | None = None,
         lang: str = "auto",
-    ) -> Prepared | None:
+    ) -> Fetched | None:
         entity = self._get_entity(key)
         if entity is None:
             return None
         probe = EntityView(entity, self._labels)
         selected = select_plan(self.plans, probe, expected)
         if selected is None:
-            return Prepared()
+            if expected is None:
+                raise ValueError(f"unsupported wikidata item {key!r}")
+            return None
 
         rule = selected.language
         orig_lang = detect_orig_lang(rule, entity, resolve_codes=self._resolve_lang_codes)
@@ -189,6 +191,9 @@ class WikidataSource(Closeable):
         )
         view = EntityView(entity, self._labels, lang=chosen_lang, orig_lang=orig_lang)
         values = {name: extractor(view) for name, extractor in selected.fields.items()}
-        links = {name: list(ref.extract(view) or ()) for name, ref in selected.links.items()}
+        links: dict[str, tuple[type[Record] | None, Sequence[str]]] = {
+            name: (ref.model, list(ref.extract(view) or ()))
+            for name, ref in selected.links.items()
+        }
         canon_key = str(selected.key(view) if selected.key is not None else key) or key
-        return Prepared(plan=selected, key=canon_key, fields=values, links=links)
+        return Fetched(model=selected.model, key=canon_key, fields=values, links=links)

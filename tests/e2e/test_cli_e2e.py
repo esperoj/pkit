@@ -101,7 +101,7 @@ def test_busybox_and_module_entry_points_stay_in_lockstep(repo, db_path):
     assert module.stdout == busybox.stdout == ""  # no persons yet, silent success
 
 
-def test_archive_lifecycle_as_processes(repo, db_path):
+def test_archive_lifecycle_as_processes(repo):
     """add -> find -> verify, one process per step, exit codes as the shell
     sees them. The verify-by-id form runs with the user standing in the tree,
     so the CAS discovery (which walks up from the path, or the cwd for ids)

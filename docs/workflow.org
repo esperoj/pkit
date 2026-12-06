@@ -2,7 +2,7 @@
 
 One rule drives the toolchain: Python packages are managed only by the pip
 family — ~venv~ (ships with CPython), ~pip~ (resolves, installs), ~pip-tools~
-(~pip-compile~ generates the locks), and ~pipx~ (global CLI installs). No
+(~pip-compile~ generates the lock), and ~pipx~ (global CLI installs). No
 ~uv~ anywhere: pipx >= 1.18 defaults to its uv backend, so every pipx call
 in the Makefile passes ~--backend pip~ (plus ~PIPX_DEFAULT_BACKEND=pip~)
 and no step ever resolves through uv. No hand-rolled locking script either:
@@ -15,14 +15,14 @@ make dev            # venv + locked dev dependencies + pkit (editable)
 make check          # format-check, lint, types, tests with coverage
 #+end_src
 
-~make dev~ is the only setup step. On a fresh clone (no lock files) it runs
+~make dev~ is the only setup step. On a fresh clone (no lock file) it runs
 ~make lock~ first. Otherwise it installs exactly the committed pins — one
 line per package, ~name==version~ — then adds ~pkit~ itself editable with
 ~--no-deps~: the project is never resolved, only installed.
 
-pkit has no runtime dependencies and no optional extras. ~pkit meta gui~
+pkit has no runtime dependencies and no optional extras. ~scripts/meta-gui~
 runs a ~datasette~ command from ~PATH~; install and update it with its own
-tool (for example ~pipx install datasette~), outside pkit's locks.
+tool (for example ~pipx install datasette~), outside pkit's lock.
 
 * Locking
 
@@ -32,34 +32,27 @@ make upgrade    # re-resolve everything to the latest versions
 #+end_src
 
 Both run ~pip-compile~ directly against ~pyproject.toml~, so dependencies
-are declared in one place only, and write:
+are declared in one place only, and write ~requirements-dev.txt~ (dev
+dependencies; pkit has zero runtime dependencies).
 
-- ~requirements.txt~ — runtime dependencies (currently empty: pkit has none)
-- ~requirements-dev.txt~ — runtime + dev dependencies (a superset)
-
-The dev lock is compiled with ~-c requirements.txt~ so shared pins stay
-identical between the two files. Locks are plain version pins — no
-artifact hashes — so ~make lock~ stays fast even on slow machines, and one
-committed lock works on every machine, Python and platform (x86_64,
-aarch64, Termux; 3.13-3.15): it records versions, not platform-specific
-artifacts. As usual for pip-compile, ~make lock~ reuses the versions
-already present in the lock files and only resolves what is new; ~make
-upgrade~ re-resolves from scratch. After editing dependencies in
-~pyproject.toml~, run ~make lock~ (or ~make upgrade~) and commit both
-files. Dependabot also watches the lock files monthly.
+Locks are plain version pins — no artifact hashes — so ~make lock~ stays fast
+even on slow machines, and one committed lock works on every machine, Python
+and platform (x86_64, aarch64, Termux; 3.13-3.15): it records versions, not
+platform-specific artifacts. As usual for pip-compile, ~make lock~ reuses the
+versions already present in ~requirements-dev.txt~ and only resolves what is
+new; ~make upgrade~ re-resolves from scratch. After editing dev dependencies in
+~pyproject.toml~, run ~make lock~ (or ~make upgrade~) and commit
+~requirements-dev.txt~. Dependabot also watches the lock file monthly.
 
 * Global install
 
 #+begin_src sh
-make install              # pipx venv: pkit + locked runtime deps
+make install              # pipx venv: pkit (zero runtime deps)
 make uninstall
 #+end_src
 
-One pipx command, nothing resolved to "latest":
-
-~pipx install --force --pip-args='--constraint requirements.txt' .~ — ~pkit~
-plus every dependency constrained to the locked versions. Every version
-in the pipx venv comes from the committed lock; nothing floats.
+One pipx command: ~pipx install --force .~ — ~pkit~ has no runtime
+dependencies to resolve.
 
 * Why ~pip-compile~ and not ~pip lock~ / ~pylock.toml~
 
@@ -77,7 +70,7 @@ artifacts — so a single lock works everywhere.
 
 ~.github/workflows/ci.yml~ runs ~make dev~ and ~make check~ on Python
 3.13, 3.14 and 3.15 — the same targets as local development, nothing
-extra. The committed lock files key the pip cache between runs.
+extra. The committed lock file keys the pip cache between runs.
 
 * Release
 

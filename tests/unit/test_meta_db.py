@@ -9,9 +9,7 @@ import json
 import re
 import sqlite3
 from contextlib import closing
-from dataclasses import field
 from pathlib import Path
-from typing import ClassVar, Literal
 
 import pytest
 
@@ -19,15 +17,12 @@ from pkit.lib import sqlite as lib_sqlite
 from pkit.meta import dump, load
 from pkit.meta.db import MetaDB
 from pkit.meta.models import (
-    File,
-    Link,
     Person,
-    Record,
     Software,
     Sound,
     Text,
     Video,
-    record_model,
+    spec_for,
 )
 from pkit.meta.serialize import from_dict, from_json
 
@@ -36,7 +31,6 @@ SHA1 = "b" * 40
 MD5 = "c" * 32
 ID = f"sha256:{SHA256}"
 MIGRATIONS = [
-    "0001_files.sql",
     "0002_persons.sql",
     "0003_texts.sql",
     "0004_text_authors.sql",
@@ -162,29 +156,6 @@ def test_put_mapping_null_json_fields_stored_as_empty(db):
     assert record.occupations == []
 
 
-def test_put_file_with_missing_id_fails_the_check(db):
-    with pytest.raises(sqlite3.IntegrityError):
-        db.put({"type": "file", "size": 3})
-
-
-def test_file_id_must_be_content_addressed(db):
-    with pytest.raises(sqlite3.IntegrityError):
-        db.put(File(id="not-a-hash"))
-
-
-def test_put_accepts_hash_id(db):
-    stored = db.put(File(id=ID, size=3, sha256=SHA256, sha1=SHA1, md5=MD5))
-
-    assert stored.slug == ID
-    record = db.get(ID)
-    assert isinstance(record, File)
-    assert record == stored
-    assert record.sha256 == SHA256
-    assert record.sha1 == SHA1
-    assert record.md5 == MD5
-    assert record.identifiers == []
-
-
 def test_get_missing_is_none(db):
     assert db.get("nope") is None
     assert db.get("") is None
@@ -241,13 +212,11 @@ def test_find_where_array_inclusion(db):
     db.put(Person(id="p1", name="Jun", identifiers=["wikidata:Q42", "viaf:113"]))
     db.put(Text(id="t1", title="Guide", genres=["dark fantasy"], identifiers=["isbn13:9780"]))
     db.put(Software(id="s1", title="Abyss", platforms=["Linux"], identifiers=["igdb:abyss"]))
-    db.put(File(id=ID, size=3, locations=["ia:x"]))
 
     assert [r.id for r in db.find(Person, where={"identifiers": "wikidata:Q42"})] == ["p1"]
     assert [r.id for r in db.find(Text, where={"identifiers": ["isbn13:9780", "nope"]})] == ["t1"]
     assert [r.id for r in db.find(Text, where={"genres": "dark fantasy"})] == ["t1"]
     assert [r.id for r in db.find(Software, where={"platforms": ["Linux", "Plan 9"]})] == ["s1"]
-    assert [r.id for r in db.find(File, where={"locations": "ia:x"})] == [ID]
     assert db.find(Person, where={"identifiers": []}) == []
     assert db.find(Person, where={"identifiers": "missing"}) == []
 
@@ -421,16 +390,6 @@ def test_find_one_by_identifiers(db):
     assert db.find_one(Person, where={"identifiers": "viaf:999"}) is None
 
 
-def test_find_one_by_hash_fields(db):
-    db.put(File(id=ID, size=3, sha256=SHA256, sha1=SHA1, md5=MD5))
-
-    for name, value in (("sha256", SHA256), ("sha1", SHA1), ("md5", MD5)):
-        record = db.find_one(File, where={name: value})
-        assert isinstance(record, File)
-        assert record.id == ID
-    assert db.find_one(File, where={"sha1": "0" * 40}) is None
-
-
 def test_find_one_identifier_tokens_match_any(db):
     db.put(Software(id="s1", title="Abyss", identifiers=["igdb:abyss"]))
 
@@ -441,10 +400,10 @@ def test_find_one_identifier_tokens_match_any(db):
 
 def test_find_one_without_model_searches_every_table(db):
     db.put(Person(id="p1", name="Jun", identifiers=["wikidata:Q42"]))
-    db.put(File(id=ID, size=3, sha256=SHA256, sha1=SHA1, md5=MD5))
+    db.put(Software(id="s1", title="Abyss", kind="game", identifiers=["igdb:abyss"]))
 
     assert db.find_one(where={"identifiers": "wikidata:Q42"}).id == "p1"
-    assert db.find_one(where={"sha1": SHA1}).id == ID
+    assert db.find_one(where={"identifiers": "igdb:abyss"}).id == "s1"
     assert db.find_one(where={"identifiers": "nope"}) is None
     # only models carrying every key are probed
     assert db.find_one(where={"name": "Jun"}).id == "p1"
@@ -459,18 +418,10 @@ def test_find_one_empty_collection_matches_nothing(db):
 
 
 def test_find_where_scalar_single_value_wraps_to_one_item_list(db):
-    db.put(File(id=ID, size=3, sha256=SHA256))
+    db.put(Video(id="v1", title="Film", duration=120))
 
-    assert [r.id for r in db.find(File, where={"size": 3})] == [ID]
-    assert db.find(File, where={"size": 4}) == []
-
-
-def test_find_one_on_tableless_model_is_none(db):
-    @record_model
-    class Tableless(Record):
-        type: Literal["tableless"] = "tableless"
-
-    assert db.find_one(Tableless, where={"identifiers": "x"}) is None
+    assert [r.id for r in db.find(Video, where={"duration": 120})] == ["v1"]
+    assert db.find(Video, where={"duration": 90}) == []
 
 
 # --- delete / validate -------------------------------------------------------
@@ -500,19 +451,6 @@ def test_validate_reports_orphans_and_duplicates(db_file):
     assert "text_authors.text_id 'gone' does not exist" in issues
     assert "duplicate record id 't1' in 'texts' and 'persons'" in issues
     assert "duplicate identifier 'wikidata:Q42' in 'persons'" in issues
-
-
-def test_validate_reports_duplicate_sha256_but_not_sha1_or_md5(db_file):
-    with MetaDB(db_file) as meta:
-        meta.put(File(id=ID, size=1, sha256=SHA256))
-        meta.put(File(id=f"sha256:{'d' * 64}", size=1, sha256=SHA256, sha1=SHA1))
-        meta.put(File(id=f"sha256:{'e' * 64}", size=1, sha1=SHA1, md5=MD5))
-
-        issues = meta.validate()
-
-    assert f"duplicate sha256 '{SHA256}' in 'files'" in issues
-    assert not any("sha1" in issue for issue in issues)
-    assert not any("md5" in issue for issue in issues)
 
 
 # --- lifecycle: context, commit, close ----------------------------------------
@@ -600,7 +538,7 @@ def test_migrate_skips_concurrently_applied(monkeypatch, db_file):
     state = {"injected": False, "busy": False}
 
     def racing_read_text(self, *args, **kwargs):
-        if self.name == "0001_files.sql" and not state["injected"] and not state["busy"]:
+        if self.name == "0002_persons.sql" and not state["injected"] and not state["busy"]:
             state["busy"] = True
             try:
                 with closing(lib_sqlite.connect(db_file)) as other:
@@ -785,7 +723,7 @@ def test_dump_load_round_trip(tmp_path):
     db_file = tmp_path / "a.db"
     repo = tmp_path / "repo"
     with MetaDB(db_file) as meta:
-        meta.put(File(id=ID, size=1, locations=["ia:item/a"]))
+        meta.put(Person(id="p1", name="Jun"))
         meta.put(Software(id="s1", title="Abyss", kind="game", series=["Tales"]))
 
     assert dump.dump(repo, db_path=db_file) == 2
@@ -793,10 +731,10 @@ def test_dump_load_round_trip(tmp_path):
     other = tmp_path / "b.db"
     assert load.load(repo, db_path=other) == 2
     with MetaDB(other) as meta:
-        file_rec = meta.get(ID)
+        person_rec = meta.get("p1")
         sw_rec = meta.get("s1")
-    assert isinstance(file_rec, File)
-    assert file_rec.locations == ["ia:item/a"]
+    assert isinstance(person_rec, Person)
+    assert person_rec.name == "Jun"
     assert isinstance(sw_rec, Software)
     assert sw_rec.series == ["Tales"]
 
@@ -814,47 +752,36 @@ def test_dump_orders_by_id_in_sqlite(tmp_path):
     assert [row["id"] for row in rows] == ["s1", "s2"]
 
 
-# --- model layout: unique / array_fields ----------------------------------------
+# --- model layout: spec_for / unique / array_fields ------------------------
 
 
-def test_model_derives_unique_and_array_fields():
-    assert Person.unique == ("id", "slug", "identifiers")
-    assert File.unique == ("id", "slug", "sha256")
-    assert "identifiers" in Person.array_fields
-    assert "occupations" in Person.array_fields
-    assert "extra" in Person.json_fields
-    assert "extra" not in Person.array_fields
-    assert File.array_fields == ("identifiers", "locations")
-    assert File.scalar_fields == ("name", "size", "sha256", "sha1", "md5")
+def test_spec_derives_unique_and_array_fields():
+    person_spec = spec_for(Person)
+    software_spec = spec_for(Software)
+    assert person_spec.unique == ("id", "slug", "identifiers")
+    assert "identifiers" in person_spec.array_fields
+    assert "occupations" in person_spec.array_fields
+    assert "extra" in person_spec.json_fields
+    assert "extra" not in person_spec.array_fields
+    assert "platforms" in software_spec.array_fields
 
 
-def test_record_model_rejects_unqueryable_unique():
-    with pytest.raises(ValueError, match="is not queryable"):
+def test_load_repo_dir_deletes_removed_records(tmp_path):
+    db_file = tmp_path / "sync.db"
+    repo = tmp_path / "repo"
+    with MetaDB(db_file) as meta:
+        meta.put(Person(id="p1", name="Keep"))
+        meta.put(Person(id="p2", name="Drop"))
+    dump.dump(repo, db_path=db_file)
 
-        @record_model
-        class BadUnique(Record):
-            unique: ClassVar[tuple[str, ...]] = ("extra",)
+    rows = [row for row in json.loads((repo / "persons.json").read_text()) if row["id"] == "p1"]
+    (repo / "persons.json").write_text(json.dumps(rows) + "
+", encoding="utf-8")
 
-    with pytest.raises(ValueError, match="is not queryable"):
-
-        @record_model
-        class MissingUnique(Record):
-            unique: ClassVar[tuple[str, ...]] = ("nope",)
-
-    with pytest.raises(ValueError, match="is not queryable"):
-
-        @record_model
-        class LinkUnique(Record):
-            links: ClassVar[tuple[Link, ...]] = (
-                Link("author_ids", "text_authors", "text_id", "person_id", "persons"),
-            )
-            author_ids: list[str] = field(default_factory=list)
-            unique: ClassVar[tuple[str, ...]] = ("author_ids",)
-
-
-def test_file_probe_instances_get_empty_ids():
-    assert File().id == ""
-    assert File(sha1=SHA1).id == ""
+    assert load.load(repo, db_path=db_file) == 1
+    with MetaDB(db_file) as meta:
+        assert meta.get("p1") is not None
+        assert meta.get("p2") is None
 
 
 # --- serialize: the record <-> JSON boundary ------------------------------------

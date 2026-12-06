@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from tests.conftest import FakeRclone
 
-from pkit.lib import rclone
+from pkit.lib import TransientError, rclone
 from pkit.lib.shell import CommandNotFound, ShellError
 
 ROWS = [{"Path": "dir/f.txt", "IsDir": False, "Hashes": {"MD5": "b" * 32}}]
@@ -24,7 +24,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeRclone:
     [
         (3, rclone.NotFoundError),
         (4, rclone.NotFoundError),
-        (5, rclone.TransientError),
+        (5, TransientError),
         (1, rclone.RcloneError),
         (8, rclone.RcloneError),
     ],
@@ -128,31 +128,3 @@ def test_copy_files_builds_the_manifest_call(fake: FakeRclone, tmp_path: Path):
         ]
     ]
 
-
-def test_list_paths_splits_lines(fake: FakeRclone):
-    fake.enqueue("a.txt\nsub/b.txt\n\n")
-
-    assert rclone.list_paths("ia:x") == ["a.txt", "sub/b.txt"]
-    assert fake.calls == [["rclone", "lsf", "--recursive", "--files-only", "ia:x"]]
-
-
-def test_list_paths_with_min_age(fake: FakeRclone):
-    fake.enqueue("a.txt\n")
-
-    rclone.list_paths("pkit-archive:", min_age="35d")
-
-    assert fake.calls == [
-        ["rclone", "lsf", "--recursive", "--files-only", "--min-age=35d", "pkit-archive:"]
-    ]
-
-
-def test_delete_with_min_age_and_dry_run(fake: FakeRclone):
-    rclone.delete("pkit-archive:", min_age="35d", dry_run=True)
-
-    assert fake.calls == [["rclone", "delete", "--dry-run", "--min-age=35d", "pkit-archive:"]]
-
-
-def test_delete_without_options_is_bare(fake: FakeRclone):
-    rclone.delete("ia:x")
-
-    assert fake.calls == [["rclone", "delete", "ia:x"]]

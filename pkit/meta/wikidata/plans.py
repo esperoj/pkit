@@ -1,19 +1,15 @@
-"""Declarative import plans: one Plan per record model.
+"""Declarative import plans: one WikidataPlan per record model.
 
 Adding a type means adding its classes, kind mapping, language rule, and
-Plan here — nothing else. QIDs and PIDs are Wikidata's own, so plans stay
-data.
-
-One QID -> kind table per plan is the single source of truth: `when`
-matches its keys, `kind` reads its values. Directors and performers stay
-plain strings by design — Person links are a Text-only feature (the
-author is the one relationship worth its own table).
+WikidataPlan here — nothing else. QIDs and PIDs are Wikidata's own, so plans
+stay data.
 """
 
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
-from pkit.meta.models import Person, Software, Sound, Text, Video
-from pkit.meta.source import LinkRef, Plan, first
+from pkit.meta.models import Person, Record, Software, Sound, Text, Video
 from pkit.meta.wikidata.extract import (
     EntityView,
     claim,
@@ -38,15 +34,58 @@ __all__ = [
     "TEXT_PLAN",
     "VIDEO_KINDS",
     "VIDEO_PLAN",
+    "LinkRef",
     "WikidataPlan",
+    "first",
+    "select_plan",
 ]
 
 
-@dataclass(frozen=True, kw_only=True)
-class WikidataPlan(Plan):
-    """A Plan plus the language rule that detects and renders its text."""
+def first(*extractors: Callable[[EntityView], Any]) -> Callable[[EntityView], Any]:
+    """Return the first truthy extracted value, or ''."""
 
+    def _extract(view: EntityView) -> Any:
+        for extractor in extractors:
+            value = extractor(view)
+            if value:
+                return value
+        return ""
+
+    return _extract
+
+
+@dataclass(frozen=True)
+class LinkRef:
+    """Declarative reference from a link field to child Wikidata QIDs."""
+
+    extract: Callable[[EntityView], Sequence[str]]
+    model: type[Record] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class WikidataPlan:
+    """Declarative rule mapping one Wikidata entity onto a Record model."""
+
+    model: type[Record]
+    when: Callable[[EntityView], bool]
     language: LanguageRule
+    fields: Mapping[str, Callable[[EntityView], Any]]
+    links: Mapping[str, LinkRef] = field(default_factory=dict)
+    key: Callable[[EntityView], Any] | None = None
+
+
+def select_plan(
+    plans: Sequence[WikidataPlan],
+    view: EntityView,
+    expected: type[Record] | None = None,
+) -> WikidataPlan | None:
+    """The plan for one entity: first when() match, or the expected model's plan."""
+    matched = [plan for plan in plans if plan.when(view)]
+    if expected is not None:
+        for plan in (*matched, *plans):
+            if plan.model is expected:
+                return plan
+    return matched[0] if matched else None
 
 
 def _work_language(*label_props: str) -> LanguageRule:
@@ -67,8 +106,6 @@ PERSON_LANGUAGE = LanguageRule(
     label_props=("P21", "P27", "P106"),
 )
 
-# Games ride Software; their classes map to kind "game" and any game-ID
-# property implies the same, so game detection stays data.
 GAME_KINDS = {
     "Q7889": "game",  # video game
     "Q7058673": "game",  # video game series

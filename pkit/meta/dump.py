@@ -12,7 +12,7 @@ from pathlib import Path
 from pkit.lib.config import as_path
 from pkit.meta import config
 from pkit.meta.db import MetaDB
-from pkit.meta.models import stored_models
+from pkit.meta.models import spec_for, stored_models
 
 __all__ = ["dump"]
 
@@ -35,9 +35,10 @@ def dump(
     repo.mkdir(parents=True, exist_ok=True)
     with MetaDB(target_db, readonly=True) as db:
         for cls in stored_models():
+            spec = spec_for(cls)
             # SQLite-side id order keeps dumps byte-identical across machines.
             rows = [asdict(record) for record in db.find(cls, sort="id")]
-            file = repo / f"{cls.table}.json"
+            file = repo / f"{spec.table}.json"
             tmp = file.with_name(file.name + ".tmp")
             tmp.write_text(
                 json.dumps(rows, ensure_ascii=False, indent=2, default=str) + "\n",

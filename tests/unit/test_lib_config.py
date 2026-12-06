@@ -31,3 +31,18 @@ def test_resolve_casts_and_precedence(monkeypatch, default, env, file_value, exp
 def test_as_bool_spells_true_and_false():
     assert config.as_bool(" ON ")
     assert not config.as_bool("off")
+
+
+@pytest.mark.parametrize(
+    ("explicit", "tool_value", "global_value", "expected"),
+    [
+        ("https://explicit.example", "https://tool.example", "https://global.example", "https://explicit.example"),
+        ("", "https://tool.example", "https://global.example", ""),
+        (None, "https://tool.example", "https://global.example", "https://tool.example"),
+        (None, "", "https://global.example", "https://global.example"),
+        (None, None, "https://global.example", "https://global.example"),
+        (None, None, "", ""),
+    ],
+)
+def test_resolve_worker_proxy(explicit, tool_value, global_value, expected):
+    assert config.resolve_worker_proxy(explicit, tool_value, global_value) == expected

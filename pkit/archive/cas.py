@@ -168,14 +168,14 @@ def ingest(source: Path, cas_dir: Path, hashes: Hashes) -> Path:
 
 
 def walk_files(root: Path) -> Iterator[Path]:
-    """Yield regular files and symlinks without following symlinks and without .git."""
+    """Yield regular files and symlinks without following symlinks, .git, or .pkit."""
     if root.is_symlink() or root.is_file():
         yield root
         return
     if not root.is_dir():
         raise InputError(f"not a file or directory: {root}")
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(name for name in dirnames if name != ".git")
+        dirnames[:] = sorted(name for name in dirnames if name not in {".git", ".pkit"})
         for name in sorted(filenames):
             item = Path(dirpath) / name
             if item.is_symlink() or item.is_file():

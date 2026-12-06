@@ -11,7 +11,6 @@ pkit meta load [--refresh] [--lang LANG] [SOURCE]    # JSON repo or source URL -
 pkit meta migrate                                   # apply pending migrations; prints each applied name
 pkit meta validate                                   # orphan link rows, duplicate ids/identifiers; silent when clean
 pkit meta find TYPE [--where KEY=VALUE] ...         # list records of one type, filtered; one JSON per line
-pkit meta gui [--host H] [--port P] [--plugins-dir D]  # browse and fix it in Datasette, writes on
 #+end_src
 
 ~REPO~ defaults to ~[meta] repo_path~. The database comes from
@@ -23,28 +22,8 @@ each issue to stdout and exits 1 if any were found (0 when clean).
 when the database is current. ~dump~, ~validate~ and ~find~ open the
 database read-only.
 
-* GUI (datasette on PATH)
-
-~pkit meta gui~ opens the database in [[https://datasette.io][datasette]], an
-external command: install it separately (~pip install datasette~, ~pipx
-install datasette~, or a distro package) so ~datasette~ is on ~PATH~.
-pkit never imports it and has no extra to install. Every table is
-writable: Datasette 1.0's permission system grants the unauthenticated
-actor — the local browser, since the server binds ~127.0.0.1~ — the
-row-level actions (~insert-row~, ~update-row~, ~delete-row~,
-~execute-write-sql~) on all of them, so the insert/edit/delete tools and
-write SQL work everywhere. Schema actions are deliberately not granted:
-the schema belongs to pkit's migrations, and a GUI that could drift it
-would break ~pkit meta load~.
-
-The database is created and migrated first, exactly like ~load~, so the GUI
-always serves the current schema; Ctrl-C stops it (exit 130, or datasette's
-own exit code). A missing ~datasette~ or a non-zero child exit becomes a
-clear error. Writes go straight to the file — run ~pkit meta dump~
-after a fixing session to sync the JSON repo. ~--host~ and ~--port~
-override the bind (defaults ~127.0.0.1~ and ~8001~, datasette's own).
-~--plugins-dir~ (or ~[meta] plugins_dir~ / ~$PKIT_META_PLUGINS_DIR~)
-passes a local plugins directory to ~datasette serve~ when non-empty.
+For interactive browsing and editing in Datasette, use
+[[file:scripts.org][scripts/meta-gui]].
 
 * Languages
 
@@ -88,14 +67,13 @@ worker_proxy = "https://worker.example/?url="
 
 * Record types
 
-| Type       | Covers                                            | id              |
-|------------+---------------------------------------------------+-----------------|
-| ~Text~     | Books, manga, comics, articles, journals, manuals | UUID4           |
-| ~Video~    | Movies, series, episodes, anime                   | UUID4           |
-| ~Sound~    | Songs, albums, singles, podcasts                  | UUID4           |
-| ~Person~   | Authors, creators                                 | UUID4           |
-| ~Software~ | Applications, libraries, OSes, video games        | UUID4           |
-| ~File~     | Content-addressed files (~pkit.archive~)          | ~sha256:<hex>~  |
+| Type       | Covers                                            | id    |
+|------------+---------------------------------------------------+-------|
+| ~Text~     | Books, manga, comics, articles, journals, manuals | UUID4 |
+| ~Video~    | Movies, series, episodes, anime                   | UUID4 |
+| ~Sound~    | Songs, albums, singles, podcasts                  | UUID4 |
+| ~Person~   | Authors, creators                                 | UUID4 |
+| ~Software~ | Applications, libraries, OSes, video games        | UUID4 |
 
 * Migrations
 
@@ -103,16 +81,15 @@ One table per ~.sql~ file under ~pkit/meta/migrations/~, applied in name
 order and recorded in a ~_migrations~ table:
 
 #+begin_example
-0001_files.sql  0002_persons.sql  0003_texts.sql  0004_text_authors.sql
+0002_persons.sql  0003_texts.sql  0004_text_authors.sql
 0005_software.sql  0006_videos.sql  0007_sounds.sql
 #+end_example
 
 Connections check migrations read-only first and only take a write lock
-when something is pending, so concurrent readers (a parallel
-~pkit archive verify~ sweep) never block each other; ~migrate()~ enables
-WAL journaling best-effort and is safe to run concurrently. Link tables
-deliberately carry no foreign keys, so records can be imported in any
-order.
+when something is pending, so concurrent readers never block each other;
+~migrate()~ enables WAL journaling best-effort and is safe to run
+concurrently. Link tables deliberately carry no foreign keys, so records
+can be imported in any order.
 
 * Sync between machines
 
@@ -124,7 +101,9 @@ git pull && pkit meta load     # on the other machine
 One file per table, one JSON array per file, rows sorted by id, so
 unchanged data produces byte-identical files (clean git diffs). Link
 tables are not synced separately — links live inside their parent rows
-and are rebuilt on load.
+and are rebuilt on load. Loading a full JSON repo also performs deletion
+sync: records removed from the JSON repo are deleted from the database
+(with orphan link rows cleaned up).
 
 * Find
 
@@ -137,7 +116,7 @@ pkit meta find person --where name=Jun                 # scalar equality
 pkit meta find text --where kind=manga,manhwa          # comma list: IN (OR within one field)
 pkit meta find text --where kind=manga --where genres=fantasy   # repeatable: ANDed across fields
 pkit meta find video --sort -duration --limit 10       # find()'s sort/limit/offset
-pkit meta find file --where sha256=abc... --json       # one JSON array instead
+pkit meta find text --where kind=manga --json          # one JSON array instead
 #+end_src
 
 Plain output is one record per line as JSON (the streaming form of a
@@ -153,7 +132,8 @@ opened read-only.
 #+begin_src python
 from pkit.meta import dump, load
 from pkit.meta.db import MetaDB
-from pkit.meta.models import File, Person, Software, Sound, Text, Video
+from pkit.meta.models import Person, Software, Sound, Text, Video
+from pkit.meta.source import Fetched, Source
 
 with MetaDB() as db:
     db.put(Text(id="t1", title="Pandora Hearts", kind="manga", author_ids=["p1"]))
@@ -164,17 +144,19 @@ with MetaDB() as db:
     dark = db.find(Text, where={"genres": "dark fantasy", "author_ids": ["p1", "p2"]})
     author = db.find_one(where={"identifiers": "wikidata:Q42"})       # any table
     by_name = db.find_one(Person, where={"name": "Jun"})              # one table
-    issues = db.validate()                      # orphans, duplicate ids/identifiers/sha256s
-    ids = [r.id for r in db.find(File, sort="-updated_at", limit=10)]  # `find`'s engine
+    issues = db.validate()                      # orphans, duplicate ids/identifiers
 
 with MetaDB(readonly=True) as db:  # no DDL, no write lock, no migrations
     record = db.get("t1")
 
 dump.dump("~/records")  # records -> JSON repo
-load.load("~/records")  # JSON repo -> records
+load.load("~/records")  # JSON repo -> records (with deletion sync)
 load.load("wikidata:Q82050")  # import a game or software item from Wikidata
 load.load("wikidata:Q42", refresh=True, lang="zh")  # force Chinese main fields
 #+end_src
+
+~Source.fetch(url)~ returns a ~Fetched(record=..., related=...)~ bundle so
+importers stay decoupled from ~MetaDB~.
 
 Four find methods cover everything:
 
@@ -193,7 +175,4 @@ Four find methods cover everything:
 ~put~ accepts a record or a plain mapping and returns the stored record;
 missing ids and slugs are filled in. Domain records use UUID4 ids and
 keep external IDs (~wikidata:...~, ~isbn13:...~, ~igdb:...~, ...) in
-~identifiers~. ~File.id~ is ~sha256:<hex>~ so re-adding the same bytes is
-the same row across machines; ~sha256~/~sha1~/~md5~ live in dedicated
-indexed columns on ~files~, and ~File.name~ is the tree name ~pkit
-archive add~ first recorded for the bytes (first add wins).
+~identifiers~.
