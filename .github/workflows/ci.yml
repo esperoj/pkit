@@ -38,7 +38,10 @@ jobs:
             requirements-dev.txt
 
       - name: Install script tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zip unzip age
+        # parallel: batch-run's engine — install it everywhere so the
+        # suite tests the real tool, not just wherever it happens to be
+        # preinstalled (a self-hosted runner had it; ubuntu-latest does not).
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zip unzip age parallel
 
       - name: Install dev environment
         run: make dev

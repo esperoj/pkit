@@ -42,9 +42,11 @@ steps:
       - mkdir -p "$APT_CACHE/partial"
       - apt-get -o Dir::Cache::archives="$APT_CACHE" update -qq
       # make: the check targets; git: the tests; zip, unzip, age: the
-      # archive-pack script the suite exercises for real.
+      # archive-pack script the suite exercises for real; parallel:
+      # batch-run's engine, so this CI sees what the self-hosted GH
+      # runner sees instead of falling back to the stub.
       - >-
         apt-get -o Dir::Cache::archives="$APT_CACHE" install -y -qq
-        --no-install-recommends make git zip unzip age
+        --no-install-recommends make git zip unzip age parallel
       - make dev
       - make check

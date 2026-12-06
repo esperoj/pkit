@@ -13,6 +13,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -620,23 +621,31 @@ class TestArchivePackEncryption:
 # --- batch-run: the batch engine's plumbing ------------------------------------
 #
 # GNU parallel itself is a system dependency, not a pkit one: when it is
-# installed the tests run against it, otherwise a minimal stand-in with the
-# semantics batch-run relies on (joblog TSV rows, --resume-failed skipping,
-# per-item exit codes) exercises the script's own plumbing end to end.
+# installed the tests run against it, otherwise a stand-in modelled on
+# the tool's actual behaviour exercises the script's plumbing end to end —
+# joblog TSV rows with a header line when the log is created, --tag output
+# naming the item, per-item exit codes, the five documented replacement
+# strings, and --resume-failed skipping by input position: the sequence-
+# number matching real GNU parallel does, NOT command matching. batch-run
+# keys resume on the rendered command itself and never passes
+# --resume-failed; the stub still implements it, so a regression back to
+# it fails in stub runs the way it failed on the self-hosted GH runner
+# (whose parallel is real, unlike the crow CI containers).
 
 PARALLEL_STUB = r"""#!/usr/bin/env bash
-# Minimal GNU parallel stand-in: joblog TSV rows, resume-failed skipping.
+# Minimal GNU parallel stand-in, modelled on the real tool's behaviour.
 set -u
-log="" resume=0 argfile="" jobs="" delay=""
+log="" resume=0 argfile="" jobs="" delay="" nul=0 tag=0
 while [ $# -gt 0 ]; do
   case $1 in
-    --will-cite|--tag) shift ;;
+    --will-cite) shift ;;
+    --tag) tag=1; shift ;;
     --jobs) jobs=$2; shift 2 ;;
     --delay) delay=$2; shift 2 ;;
     --joblog) log=$2; shift 2 ;;
     --resume-failed) resume=1; shift ;;
     --arg-file) argfile=$2; shift 2 ;;
-    -0) shift ;;
+    -0) nul=1; shift ;;
     --) shift; break ;;
     *) shift ;;
   esac
@@ -644,25 +653,75 @@ done
 printf '%s\n' "$0 $*" >> "${PARALLEL_ARGS_LOG:-/dev/null}"
 cmd="$*"
 [ -n "$log" ] || exit 255
-declare -A done_cmd=()
-if [ "$resume" -eq 1 ] && [ -f "$log" ]; then
-  while IFS=$'\t' read -r seq host start runtime send recv exitv sig command; do
-    [ "$exitv" = 0 ] && done_cmd["$command"]=1
-  done < "$log"
+items=()
+if [ "$nul" -eq 1 ]; then
+  while IFS= read -r -d '' item; do items+=("$item"); done < "$argfile"
+else
+  mapfile -t items < "$argfile"
 fi
-mapfile -t items < "$argfile"
+# render ITEM -> RENDERED: the five replacement strings, after parallel's
+# own definitions ({} item, {/} basename, {//} dirname, {.} without the
+# trailing extension, {/.} both), sentinel-phased so brace text in the
+# item survives unre-expanded.
+render() {
+  local item=$1 base dir noext base_noext out
+  base=${item##*/}
+  case $item in */*) dir=${item%/*} ;; *) dir=. ;; esac
+  [ "$dir" ] || dir=/
+  noext=$item
+  case $base in *.*) noext=${item%.*} ;; esac
+  base_noext=$base
+  case $base in *.*) base_noext=${base%.*} ;; esac
+  out=${cmd//"{}"/$'\x01'}
+  out=${out//"{/}"/$'\x02'}
+  out=${out//"{//}"/$'\x03'}
+  out=${out//"{.}"/$'\x04'}
+  out=${out//"{/.}"/$'\x05'}
+  out=${out//$'\x01'/$item}
+  out=${out//$'\x02'/$base}
+  out=${out//$'\x03'/$dir}
+  out=${out//$'\x04'/$noext}
+  out=${out//$'\x05'/$base_noext}
+  RENDERED=$out
+}
+# The joblog: a header line when the file is created, rows appended with
+# sequence numbers continuing after the highest one already there.
 seq_num=1
-if [ -f "$log" ]; then seq_num=$(( $(wc -l < "$log") + 1 )); fi
+declare -A exit_by_seq=()
+if [ -s "$log" ]; then
+  while IFS=$'\t' read -r seq _ _ _ _ _ exitv _ _; do
+    case $seq in '' | *[!0-9]*) continue ;; esac
+    exit_by_seq[$seq]=$exitv
+    [ "$seq" -lt "$seq_num" ] || seq_num=$((seq + 1))
+  done < "$log"
+else
+  printf 'Seq\tHost\tStarttime\tJobRuntime\tSend\tReceive\tExitval\t_Signal\tCommand\n' > "$log"
+fi
 fail=0
+position=0
 for item in "${items[@]}"; do
+  position=$((position + 1))
   [ -z "$item" ] && continue
-  rendered=${cmd//\{\}/$item}
-  [ -n "${done_cmd[$rendered]-}" ] && continue
-  bash -c "$rendered" >/dev/null 2>&1
+  render "$item"
+  # --resume-failed: jobs are identified by sequence number — the input
+  # position — so a succeeded position is skipped and a failed one rerun.
+  # Real parallel matches exactly this way, which is why sharing one log
+  # across shards mis-skips under --resume-failed.
+  if [ "$resume" -eq 1 ] && [ "${exit_by_seq[$position]-unset}" = 0 ]; then
+    continue
+  fi
+  out=$(bash -c "$RENDERED" 2>&1)
   rc=$?
   [ $rc -ne 0 ] && fail=$((fail + 1))
+  if [ -n "$out" ]; then
+    if [ "$tag" -eq 1 ]; then
+      while IFS= read -r line; do printf '%s\t%s\n' "$item" "$line"; done <<< "$out"
+    else
+      printf '%s\n' "$out"
+    fi
+  fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$seq_num" ":" "0" "0" "0" "0" "$rc" "0" "$rendered" >> "$log"
+    "$seq_num" ":" "0" "0" "0" "0" "$rc" "0" "$RENDERED" >> "$log"
   seq_num=$((seq_num + 1))
 done
 [ $fail -gt 0 ] && exit 1
@@ -706,7 +765,12 @@ def run_batch(args, *, input: str = "", prepend_path=None, cwd=None, env=None):
 
 
 def log_rows(path: Path) -> list[list[str]]:
-    return [line.split("\t") for line in path.read_text().splitlines() if line.strip()]
+    """Data rows of a joblog — the header line GNU parallel writes is not data."""
+    return [
+        line.split("\t")
+        for line in path.read_text().splitlines()
+        if line.strip() and not line.startswith("Seq\t")
+    ]
 
 
 class TestBatchRunArguments:
@@ -893,6 +957,171 @@ class TestBatchRunBatches:
         assert result.returncode == 2
         assert "GNU parallel itself failed" in result.stderr
 
+    def test_joblog_carries_parallels_header_line(self, tmp_path, parallel_env):
+        """Real parallel starts every joblog with a header row; the stub
+        writes the same line, so both CIs see the same file shape."""
+        log = tmp_path / "run.tsv"
+        run_batch(
+            ["--log", str(log), "--", "true"], input="a\n", prepend_path=parallel_env, cwd=tmp_path
+        )
+        lines = log.read_text(encoding="utf-8").splitlines()
+        header = lines[0].split("\t")
+        assert header[:7] == [
+            "Seq",
+            "Host",
+            "Starttime",
+            "JobRuntime",
+            "Send",
+            "Receive",
+            "Exitval",
+        ]
+        assert header[8] == "Command"
+        assert len(header) == 9
+        assert len(lines) == 2  # the header plus the one data row
+
+    def test_rerun_after_the_stream_changed_is_not_mis_skipped(self, tmp_path, parallel_env):
+        """The skip is keyed on rendered commands, not input positions: items
+        added in front of the stream still run while the succeeded ones stay
+        skipped. (parallel's --resume-failed, matching by position, would
+        drop exactly the new items — the bug the GH runner exposed.)"""
+        log = tmp_path / "run.tsv"
+        for name in ("old1", "old2"):
+            (tmp_path / name).mkdir()
+        first = run_batch(
+            ["--log", str(log), "--", "test", "-d", "{}"],
+            input="old1\nold2\n",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+        assert first.returncode == 0, first.stderr
+
+        (tmp_path / "new0").mkdir()
+        second = run_batch(
+            ["--log", str(log), "--", "test", "-d", "{}"],
+            input="new0\nold1\nold2\n",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+
+        assert second.returncode == 0, second.stderr
+        assert "3 items: 1 ok, 0 failed, 2 skipped" in second.stderr
+        commands = [row[8] for row in log_rows(log)]
+        assert "test -d new0" in commands  # the new item ran...
+        assert commands.count("test -d old1") == 1  # ...and the old ones not again
+
+    def test_shard_rerun_resumes_within_its_own_shard(self, tmp_path, parallel_env):
+        """Two shards share one log; a shard's rerun resumes only its own
+        items — succeeded ones skipped, the failed one retried."""
+        log = tmp_path / "shared.tsv"
+        items = "\n".join(f"item-{n}" for n in range(8)) + "\n"
+        for n in (2, 3, 4):  # shard 1/2 covers items 2-5; item-5 fails first
+            (tmp_path / f"item-{n}").write_text("x", encoding="utf-8")
+
+        first = run_batch(
+            ["--shard", "1/2", "--log", str(log), "--", "test", "-f", "{}"],
+            input=items,
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+        assert first.returncode == 1
+        assert "4 items: 3 ok, 1 failed" in first.stderr
+
+        (tmp_path / "item-5").write_text("fixed", encoding="utf-8")
+        second = run_batch(
+            ["--shard", "1/2", "--log", str(log), "--", "test", "-f", "{}"],
+            input=items,
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+
+        assert second.returncode == 0, second.stderr
+        assert "4 items: 1 ok, 0 failed, 3 skipped" in second.stderr
+        commands = [row[8] for row in log_rows(log)]
+        assert commands.count("test -f item-2") == 1  # never re-run
+        assert commands.count("test -f item-5") == 2  # retried after the fix
+        # the other shard's items never touched this log
+        assert not any(f"test -f item-{n}" in commands for n in (0, 1, 6, 7))
+
+    def test_resume_matches_the_rendered_command(self, tmp_path, parallel_env):
+        """The skip set is keyed on the command as rendered with the other
+        documented replacement strings, so {/}-templates resume too."""
+        log = tmp_path / "run.tsv"
+        first = run_batch(
+            ["--log", str(log), "--", "echo", "{/}"],
+            input="dir/a.txt\ndir/b.txt\n",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+        assert first.returncode == 0, first.stderr
+        commands = [row[8] for row in log_rows(log)]
+        assert sorted(commands) == ["echo a.txt", "echo b.txt"]
+
+        second = run_batch(
+            ["--log", str(log), "--", "echo", "{/}"],
+            input="dir/a.txt\ndir/b.txt\n",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+
+        assert second.returncode == 0, second.stderr
+        assert "2 items: 0 ok, 0 failed, 2 skipped" in second.stderr
+        assert [row[8] for row in log_rows(log)] == commands  # nothing new ran
+
+    def test_nul_separated_stream_resumes_too(self, tmp_path, parallel_env):
+        log = tmp_path / "run.tsv"
+        first = run_batch(
+            ["--log", str(log), "--", "echo", "n-{}"],
+            input="a\0b\0",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+        assert first.returncode == 0, first.stderr
+        assert "2 items: 2 ok, 0 failed, 0 skipped" in first.stderr
+
+        second = run_batch(
+            ["--log", str(log), "--", "echo", "n-{}"],
+            input="a\0b\0c\0",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+
+        assert second.returncode == 0, second.stderr
+        assert "3 items: 1 ok, 0 failed, 2 skipped" in second.stderr
+        assert sorted(row[8] for row in log_rows(log)) == ["echo n-a", "echo n-b", "echo n-c"]
+
+
+@needs_parallel
+class TestBatchRunRealParallel:
+    """The stub models these contracts after the real tool; wherever real
+    GNU parallel is installed (the self-hosted GH runner) they are pinned
+    against the thing itself — exactly the behaviours that made GH go red
+    while crow's stub-only containers stayed green."""
+
+    def test_joblog_header_is_written_once_even_across_appends(self, tmp_path):
+        log = tmp_path / "run.tsv"
+        for command in ("echo x-{}", "echo y-{}"):
+            result = run_batch(["--log", str(log), "--", command], input="a\n", cwd=tmp_path)
+            assert result.returncode == 0, result.stderr
+        lines = log.read_text(encoding="utf-8").splitlines()
+        header = lines[0].split("\t")
+        assert header[:7] == [
+            "Seq",
+            "Host",
+            "Starttime",
+            "JobRuntime",
+            "Send",
+            "Receive",
+            "Exitval",
+        ]
+        assert header[8] == "Command"
+        assert sum(1 for line in lines if line.startswith("Seq\t")) == 1  # append keeps it
+        assert sorted(line.split("\t")[8] for line in lines[1:]) == ["echo x-a", "echo y-a"]
+
+    def test_tagged_output_names_the_item(self, tmp_path):
+        result = run_batch(["--", "echo", "hi"], input="a\n", cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert "a\thi" in result.stdout  # --tag prefixes the item and a tab
+
 
 # --- meta-gui: the datasette PATH launcher -------------------------------------
 
@@ -930,10 +1159,12 @@ class TestMetaGui:
             assert "true" in argv
         assert "--host" in argv and "127.0.0.2" in argv
         assert "--port" in argv and "9001" in argv
-        # the database exists and carries the current schema
+        # the database exists and carries the current schema. closing():
+        # sqlite3's context manager commits or rolls back but never closes,
+        # and the connection GC'd later is what CI's ResourceWarning was.
         import sqlite3
 
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
         assert {"persons", "texts"} <= tables
 
