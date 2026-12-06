@@ -508,3 +508,275 @@ Plan for this when v1
     then use PEP 810 native =lazy import= in =pkit/cli.py= so invoking one tool does not
     eagerly import all three.
   - Tags: :cli: :perf: :python315:
+
+* TODO Update README.org philosophy, add Pragmatic value, and add AI Design Gate (and AGENTS.md)
+  - Rewrite =README.org= to be shorter and enforce the toolkit's actual boundaries.
+  - Add *Pragmatic (80/20)* explicitly to Section 1 alongside Personal, Small-Scale,
+    Simplicity, Longevity, Frugal, and Automation-First.
+  - Clarify scope: =pkit= is a prototype personal toolkit for digital preservation and
+    personal automation workflows (not exclusively digital preservation).
+  - Update the Architecture diagram and Boundaries table in =README.org= to reflect the
+    target design once implemented:
+    - =archive= owns its repo-local =.pkit/manifest.json= and depends on =lib= + =wayback=
+      only (no dependency on =meta=).
+    - No =aria2c= wrapper; no =Closeable= on stateless wrappers; no custom error taxonomies
+      beyond stdlib =ValueError=/=OSError= and shared =TransientError= / =PkitError=.
+    - Add a 3-tier placement rule: system =bin/= (generic wrappers outside pkit),
+      =scripts/= (thin glue combining pkit with external commands like =archive-pack= and
+      =meta-gui=), =pkit/<tool>= (state invariants, protocols, or complex parsing).
+  - Add a mandatory *Design Gate (Humans & AI)* section near the top of =README.org= AND
+    create a short root =AGENTS.md= mirroring it so coding agents always read it first:
+    - Rule 0: Audit every user request against this philosophy BEFORE designing or writing
+      code. If a request adds bloat, duplicates a simple shell/CLI call, or introduces
+      speculative abstractions, STOP, push back, and propose the simpler alternative—even
+      when the user explicitly asked for the bloated version.
+    - Gate checklist: (1) Can this be a documented pipeline or 1-line external CLI call?
+      (2) Does it introduce a speculative abstraction/protocol for a single implementation?
+      (3) Can it be pure functions + plain data instead of class hierarchies, decorators, or
+      new exception trees? (4) Will data stay readable in 20 years with plain POSIX/git/JSON/
+      SQLite tools? (5) Do tests prove real contracts/invariants rather than chasing
+      artificial branch coverage?
+  - Tags: :docs: :philosophy: :ai-gate:
+
+* TODO Trim supporting repo ceremony and remove 100% coverage straitjacket
+  - Remove empty =requirements.txt=.
+  - Update =Makefile=:
+    - Remove =requirements.txt= generation and =-c requirements.txt= from =lock=, =upgrade=,
+      =dev=, and =install= (install =.= directly with =pipx= without constraint file, and
+      compile only =requirements-dev.txt= from =pyproject.toml=).
+  - Remove =.devcontainer/= (=Dockerfile= and =devcontainer.json=).
+  - Update =.github/dependabot.yml=: keep only =github-actions= and =pip= (remove both
+    =docker= entries, as there is no root =Dockerfile= and =.devcontainer= is removed).
+  - Update =pyproject.toml=: remove =fail_under = 100= from =[tool.coverage.report]= (keep
+    =branch = true=, =show_missing = true=, =skip_covered = true= so coverage stays visible
+    without forcing dead-branch mocks).
+  - Update =docs/workflow.org= to match removal of =requirements.txt=.
+  - Tags: :cleanup: :packaging: :ci:
+
+* TODO Unify error model, remove Closeable boilerplate, and centralize worker_proxy resolution
+  - Unify errors in =pkit/lib/= (new =pkit/lib/errors.py= or in =pkit/lib/__init__.py=):
+    - Define =PkitError(Exception)= as the base for operational errors, and
+      =TransientError(PkitError)= for retry-safe temporary failures.
+    - Keep =ShellError(PkitError)=, =CommandNotFound(FileNotFoundError)= (an =OSError=, NOT
+      =PkitError=, so missing binaries automatically exit 2), =HttpError(PkitError)=, and
+      =RcloneError(PkitError)= / =NotFoundError(RcloneError)=.
+    - Update =pkit/lib/rclone.py= to raise =pkit.lib.TransientError= on exit code 5 instead
+      of a separate =rclone.TransientError=.
+    - Add one shared =http_is_transient(exc: HttpError) -> bool= helper (True when
+      =exc.status_code is None or exc.status_code == 429 or exc.status_code >= 500=) and
+      =http_is_auth(exc: HttpError) -> bool= (=status_code in (401, 403)=).
+    - Add one shared =exit_code_for(exc: Exception) -> int= in =pkit/lib/cli.py=:
+      - =(ValueError, OSError)= -> =EXIT_USAGE= (2)
+      - =TransientError= -> =EXIT_TEMPFAIL= (75)
+      - =HttpError= -> =EXIT_TEMPFAIL= if transient, =EXIT_USAGE= if auth, else =EXIT_ERROR=
+      - anything else -> =EXIT_ERROR= (1)
+    - Update =pkit/meta/cli.py= (=_load=) to use =exit_code_for(exc)=.
+  - Remove =Closeable= from =pkit/lib/__init__.py=:
+    - Remove =Closeable=, =close()= no-ops, and =_owns_http= / =_owned= tracking from
+      =HttpClient= (=pkit/lib/http.py=), =WaybackClient=, =WikidataSource=, =RcloneBackend=,
+      and =WaybackBackend=. Keep =Database= (=pkit/lib/sqlite.py=) as a context manager since
+      SQLite connections hold real OS handles.
+    - Ensure HTTP responses read in =WaybackClient._request= and
+      =WikidataSource._wbgetentities= close their response body cleanly (=with closing(...)=).
+  - Centralize =worker_proxy= resolution in =pkit/lib/config.py=:
+    - Add one helper =resolve_worker_proxy(explicit: str | None, tool_value: str | None,
+      global_value: str) -> str= so =None= / empty config inherits =global_value=, non-empty
+      overrides, and explicit =""= opts out consistently across =HttpClient=,
+      =WaybackClient=, and =WikidataSource= without duplicating comments/branches.
+  - Update tests (=test_lib_cli.py=, =test_lib_http.py=, =test_lib_rclone.py=,
+    =test_meta_load_url.py=, =test_meta_load_edges.py=) and remove tests that only asserted
+    no-op =close()= behavior.
+  - Tags: :lib: :errors: :config: :simplify:
+
+* TODO Replace aria2c wrapper and Progress plumbing with stdlib HTTP Range resume and inline TTY progress
+  - Delete =pkit/lib/aria2c.py= and =tests/unit/test_lib_aria2c.py=.
+  - Remove =Progress= from =pkit/lib/__init__.py= and remove =format_progress=,
+    =progress_reporter=, =end_progress= from =pkit/lib/cli.py= (and their tests in
+    =test_lib_cli.py=).
+  - Update =pkit/lib/http.py=:
+    - Remove =Downloader=, =downloader=, =[http] downloader= / =PKIT_HTTP_DOWNLOADER=, and
+      =_download_aria2c=.
+    - Update =HttpClient.download(url, dest, *, resume: bool = False, progress: bool | None
+      = None) -> Path=:
+      - When =resume=True= and =dest= exists with =offset = dest.stat().st_size > 0=, send
+        =Range: bytes={offset}-=.
+      - If status is =206=: verify =Content-Range= starts with =f"bytes {offset}-"= (if valid,
+        open ="ab"= and append; if malformed/mismatched, fall back to truncating ="wb"= from
+        0).
+      - If status is =200=: server ignored Range -> open ="wb"= and stream from byte 0.
+      - If status is =416=: close response and return =dest= cleanly if =offset > 0= (caller
+        will hash-verify =dest=; if corrupt or size mismatch, caller deletes =dest= and can
+        retry cleanly). Note: ensure =self.request()= or download path allows inspecting
+        =200=/=206=/=416= cleanly without turning =416= into a fatal error before checking.
+      - On failure during streaming: if =resume=True=, keep partial =dest= on disk for the
+        next retry; if =resume=False=, unlink =dest=.
+      - Inline progress: when =progress= is True (or =None= and =sys.stderr.isatty()=), write a
+        compact carriage-returned line to =sys.stderr= throttled at >= 0.25s intervals (e.g.
+        =12.3/20.0 MiB (61%) 1.8 MiB/s\r=), finishing with =\n= (or clearing cleanly). When
+        not a TTY, emit nothing.
+  - Update =tests/conftest.py= (=isolated_config=): remove =PKIT_HTTP_DOWNLOADER= and the
+    =aria2c.which= monkeypatch.
+  - Rewrite =test_lib_http.py= download tests to cover =206= append, =200= fallback, =416=
+    handling, partial file preservation on =resume=True=, and TTY stderr output.
+  - Tags: :http: :resume: :frugal: :cleanup:
+
+* TODO Unify pkit wayback cdx and adopt shared error model in wayback
+  - Update =pkit/wayback/client.py=:
+    - Replace the 6-class error hierarchy (=InputError=, =AuthError=, =RateLimitError=,
+      =JobTimeoutError=, =JobFailedError=) with shared semantics:
+      - Raise =ValueError= on invalid input (=url == ""=) and auth errors (=401=/=403=, e.g.
+        =AuthError(ValueError)= if kept for readable message, or plain =ValueError=).
+      - Raise =pkit.lib.TransientError= on =http_is_transient(exc)= (=status_code is None=,
+        =429=, >= =500=) and on queue/poll timeouts (=JobTimeoutError(TransientError)= or
+        plain =TransientError=). This fixes the bug where Wayback =5xx= and socket drops
+        exited =1= instead of =75=.
+      - Raise =WaybackError(PkitError)= for permanent failures (missing =job_id=, SPN2 job
+        failed, non-transient =4xx=).
+    - Simplify =_wayback_settings()= via =pkit.lib.config= and =resolve_worker_proxy=.
+  - Update =pkit/wayback/cli.py=:
+    - Use =pkit.lib.cli.exit_code_for= instead of custom =_exit_code_for_error=.
+    - Collapse =cdx query=, =cdx list=, and =cdx export= into one =pkit wayback cdx= command:
+      - =pkit wayback cdx [URL] [--match-type exact|prefix|host|domain] [--limit N]
+        [--distinct] [--format tsv|csv|json]=
+      - Keep =--json= as an alias for =--format json= if convenient, or standardize on
+        =--format tsv|csv|json= (default =tsv=).
+      - =--distinct= applies =distinct_captures(captures)= cleanly alongside any
+        =--match-type=, =--limit=, or =--format=.
+  - Update =tests/unit/test_wayback_client.py=, =tests/unit/test_wayback_cli.py=, and
+    =tests/integration/test_save_flow.py= (including asserting =500= and transport drops map to
+    =EXIT_TEMPFAIL= = 75).
+  - Tags: :wayback: :cli: :errors:
+
+* TODO Decouple archive from meta/SQLite using repo-local .pkit/manifest.json and clean backends
+  - *Invariant*: =pkit/archive= must NEVER import =pkit.meta= or =sqlite3=. Update
+    =tests/unit/test_boundaries.py= so =ALLOWED["archive"] = frozenset({"pkit.version",
+    "pkit.lib", "pkit.wayback"})=.
+  - Design the repo-local manifest (=pkit/archive/manifest.py=, replacing =pkit/archive/db.py=):
+    - Location: =<repo>/.pkit/manifest.json= (discovered by walking up to =.git= from target
+      =path= or from =Path.cwd()= when no path is given, e.g. =match=, =find= without path;
+      when explicit =cas_dir= is given with no =.git=, derive manifest alongside or accept
+      =manifest_path= keyword override in Python SDK).
+    - JSON schema: flat object keyed by bare =sha256= hex digest (sorted keys):
+      ={"<sha256>": {"size": int, "sha1": str, "md5": str, "locations": [str, ...]}}=
+      Do NOT store tree paths, =name=, =slug=, or timestamps (=created_at=/=updated_at=) in
+      JSON—git + symlinks already own paths and names, and omitting timestamps keeps git
+      diffs zero-noise.
+    - Concurrency & atomicity:
+      - Read-only commands (=find=, =verify=, =fix=) read =manifest.json= directly without
+        taking any lock (safe under GNU =parallel= / =batch-run=).
+      - Mutating operations (=add=, =copy=, =match=, =forget=, =remove_location=, =get= when
+        registering a newly discovered remote location) take an =fcntl.flock= on
+        =<cas>/.lock= during read-modify-write and flush via temp file in =.pkit/= +
+        =fsync= + =os.replace()=.
+      - Inside loops (=add=, =match=), update in-memory and write once at the end (no
+        O(N^2) per-file rewrite); inside slow =copy= (especially =wayback:=), flush
+        atomically in =try/finally= (or periodically) so Ctrl-C / mid-batch failure never
+        loses completed uploads.
+    - Update =pkit/archive/cas.py=: =walk_files()= MUST skip =.pkit= alongside =.git=, and
+      =archive.add()= MUST refuse paths inside =.pkit= just as it refuses =cas=.
+  - Refactor backends (split destination vs location ops; remove per-loop client churn):
+    - In =pkit/archive/rclone.py=: remove =RcloneBackend(Closeable)= and =map_rclone_error=;
+      provide stateless functions =list_remote(prefix)=, =copy_to_remote(prefix, root,
+      entries)=, =verify_location(location, want)=, =fetch_location(location, dest)= calling
+      =pkit.lib.rclone= directly (raising =pkit.lib.TransientError=, =ValueError=,
+      =ArchiveError=).
+    - In =pkit/archive/wayback.py=: stop constructing =WaybackBackend(prefix, stage=...)=
+      inside per-location loops in =verify=, =drop=, and =get=. Construct one
+      =WaybackClient= / =HttpClient= per call and pass it into =verify_wayback(...)` /
+      =fetch_wayback(...)=; map =http_is_transient= failures to =TransientError=.
+  - Resumable =archive.get=:
+    - Stage downloads in =<cas>/tmp/<sha256>.part= (NOT =TemporaryDirectory=), passing
+      =resume=True= to =HttpClient.download=.
+    - Keep =.part= on =TransientError= / interrupt so retry resumes.
+    - On verified hash match: ingest into =<cas>/<aa>/<sha256>= (removing =.part=). On
+      finished-file hash mismatch: unlink =.part= before trying next candidate or failing.
+  - Drop =pkit archive cleanup= (and =archive.cleanup=, =CleanupResult=, plus unused
+    =rclone.list_paths= / =rclone.delete= if nothing else calls them). Document
+    =rclone delete --min-age=35d pkit-archive:= in =docs/archive.org= instead.
+  - Update =pkit/archive/__init__.py= & =cli.py=:
+    - Replace =db_path== kwarg with =manifest_path== across SDK functions.
+    - =archive.find=: filter in memory over the loaded manifest (sorted by =id= or =size=,
+      supporting =id=, =-id=, =size=, =-size=; update =--sort= help and default to =id=).
+    - Update CLI handlers to use =pkit.lib.cli.exit_code_for=; decide/remove =--quiet= on
+      =get= (progress already auto-disables on non-TTY, or keep =--quiet= if TTY suppression
+      is desired).
+    - Check =record_ids= format: accept bare =sha256= or =sha256:<hex>= consistently.
+  - Update all archive unit/integration/e2e tests (=test_archive_*.py=,
+    =test_archive_flow.py=, =test_cli_e2e.py=, =conftest.py=).
+  - Tags: :archive: :preservation: :json: :resume: :refactor:
+
+* TODO Clean up pkit/meta: drop File, drop @record_model magic, fix load sync deletions, move gui to scripts/
+  - Keep the 5 domain tables (=persons=, =texts=, =text_authors=, =software=, =videos=,
+    =sounds=). Do NOT add =url= to =texts= yet.
+  - Remove =File= from =pkit/meta/models.py=, remove =0001_files.sql= from
+    =pkit/meta/migrations/= (do NOT add a migration that runs =DROP TABLE files=, so existing
+    user databases do not lose legacy rows before manual migration).
+  - Replace metaprogramming in =pkit/meta/models.py=:
+    - Remove =@dataclass_transform=, =@record_model=, =slots=True=, =type_name()=, global
+      mutable =RECORD_TYPES=, and inheritance from a =Record= base class.
+    - Define =Person=, =Text=, =Software=, =Video=, =Sound= as ordinary
+      =@dataclass(frozen=True, kw_only=True)= classes with explicit =type: Literal["..."]=
+      and =MODELS = (Text, Video, Sound, Person, Software)= tuple + union alias
+      =type Record = Text | Video | Sound | Person | Software=.
+    - Compute schema layout (=ModelSpec= or pure helpers over =fields(cls)=: =scalar_fields=,
+      =json_fields=, =array_fields=, =links=, =unique=) without mutating =ClassVar=s or
+      allowing =Tableless= dummy subclasses.
+  - Fix repo sync deletion propagation in =pkit/meta/load.py=:
+    - When loading from a JSON repo directory (=<repo>/<table>.json=), synchronize the
+      corresponding tables transactionally so records deleted on another machine (and absent
+      from the JSON repo) are also deleted from SQLite instead of silently resurrecting on
+      the next =dump=. (Single-file =load one.json= can remain additive, or replace only when
+      loading a full repo dir; document clearly.)
+  - Move =gui= out of core CLI:
+    - Delete =pkit/meta/gui.py= and the =gui= subcommand from =pkit/meta/cli.py= (and
+      =test_meta_gui.py= + gui tests in =test_meta_cli.py=).
+    - Add =scripts/meta-gui=: executable script reading =[meta] db_path= and =[meta]
+      plugins_dir= via =pkit.meta.config= / =pkit.lib.config=, running =MetaDB= migrations
+      first, and replacing the process with =os.execvp("datasette", ["datasette", "serve",
+      ...])= (keeping the 4 row-level =-s permissions.<action>.unauthenticated true= grants).
+      Add smoke tests in =test_scripts.py=.
+  - Update =test_meta_db.py=, =test_meta_cli.py=, =test_cli_e2e.py= (remove =File= and
+    =Tableless= assertions, test deletion sync on repo load).
+  - Tags: :meta: :models: :sqlite: :scripts: :cleanup:
+
+* TODO Simplify pkit/meta/source.py, load.py, and break wikidata circular import
+  - Keep =wikidata= inside =pkit/meta/= and keep =Source= cleanly extensible for future
+    internal sources (articles, websites, etc.).
+  - Unify =pkit/meta/source.py= onto one data contract:
+    - Remove =Plan=, =LinkRef=, =select_plan=, and =Source.plans= =@property= from
+      =source.py=.
+    - Define one return record =Fetched= (e.g. =model=, =key=, =fields=,
+      =links: Mapping[str, tuple[type[Record] | None, Sequence[str]]]=).
+    - =Source= needs only =name: str=, =match(url: str) -> str | None=, and
+      =fetch(key: str, *, expected: type[Record] | None = None, lang: str = "auto") ->
+      Fetched | None=.
+  - Update =pkit/meta/load.py=:
+    - Delete the dual =if prepared is not None: ... else: ...= branches in =_import_key=.
+    - Extract explicit import-state helpers out of the 85-line =_import_key= closure so cycle
+      tracking (=resolved=, =provisional=, =visiting=) and merging are clear and small.
+  - Keep =WikidataPlan= and combinators (=first=, =claim=, =claims=, =ext_ids=, =kind_of=,
+    =select_plan=) internal inside =pkit/meta/wikidata/plans.py= and =wikidata/client.py=
+    (having =WikidataSource.fetch= return =Fetched=).
+  - Break the =pkit/meta/wikidata/extract.py= <-> =language.py= cycle:
+    - Move tag/text primitives (=text_map=, =monolingual_map=, =extract_item_ids=,
+      =normalize_lang=, =matches_lang=, =pick_text=) below =EntityView= / =LanguageRule= so
+      =language.py= imports =extract.py= cleanly at module top-level.
+    - Delete =_View(Protocol)= and all 4 function-local lazy imports in =language.py=.
+  - Update =test_meta_load_edges.py=, =test_meta_load_url.py=, and =test_meta_extract.py=
+    (=FakeSource= now returns =Fetched= directly).
+  - Tags: :meta: :wikidata: :source: :refactor:
+
+* TODO Rewrite docs/*.org for redesigned APIs and run full check
+  - Update =docs/archive.org=: document =.pkit/manifest.json= (no SQLite, no =meta= sync,
+    =cwd= discovery), stdlib =Range= resume (=<cas>/tmp/<sha256>.part= + inline TTY
+    progress), removal of =cleanup= (documented as =rclone delete --min-age=35d
+    pkit-archive:=), and =manifest_path== replacing =db_path==.
+  - Update =docs/meta.org=: remove =File= and =pkit meta gui= (point to =scripts/meta-gui=),
+    document full-repo deletion sync in =load=, update =Source= / =Fetched= wording.
+  - Update =docs/wayback.org=: document unified =pkit wayback cdx [--distinct] [--format ...]=
+    and =5xx=/network failure -> exit =75=.
+  - Update =docs/scripts.org=: document =scripts/meta-gui= alongside =archive-pack= (and note
+    =batch-run= lives externally for now).
+  - Run =make check= (=format-check=, =lint=, =typecheck=, =coverage=) and verify all unit,
+    integration, and e2e tests pass cleanly.
+  - Tags: :docs: :verification:
