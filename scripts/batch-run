@@ -27,14 +27,20 @@
 #   -h, --help     this help
 #
 # Shard + log: shards of one command share its default log — each shard
-# only ever submits its own items, so jobs finished by other shards are
-# simply never re-run (see the joblog below).
+# only ever submits its own items, and the resume skip is keyed on the
+# rendered command, so jobs finished by other shards are simply never
+# re-run (see the joblog below).
 #
-# Resume and retry: re-running with the same --log skips items that
-# succeeded and retries the failed ones (parallel's --resume-failed).
-# The default log gives that for free: the file name is a hash of the
-# command words, so a rerun of the same command finds its own log in ./logs,
-# and a different command never collides with it. Give a batch its own
+# Resume and retry: re-running with the same --log skips the items whose
+# command the log records as succeeded and resubmits the failed ones —
+# batch-run drops them from the stream itself, because parallel's
+# --resume-failed matches jobs by input position, which is only correct
+# when every run feeds the exact same stream: shards of one command feed
+# different streams to the same log, and a stream that grew or shifted
+# between runs would be mis-skipped. The default log gives resume for
+# free: the file name is a hash of the command words, so a rerun of the
+# same command finds its own log in ./logs, and a different command never
+# collides with it. Give a batch its own
 # explicit --log when two commands share items or when a time-scoped log
 # (logs/copy-2026-10.tsv) is wanted, or pass --fresh.
 #
@@ -63,6 +69,37 @@ in_shard() {
 	sum=$(printf '%s' "$1" | cksum)
 	sum=${sum%%[!0-9]*}
 	[ $((sum % shard_m)) -eq $(((shard_n - 1) % shard_m)) ]
+}
+
+# render TEMPLATE ITEM -> RENDERED: the command GNU parallel would run, with
+# the five documented replacement strings expanded. Sentinels keep brace
+# text inside an item from being expanded twice. A template using any other
+# parallel string ({#}, {= =}, ...) renders differently, never matches a
+# logged row and is therefore always resubmitted — harmless, just without
+# the skip.
+render() {
+	local template=$1 item=$2 base dir noext base_noext out
+	base=${item##*/}
+	case $item in
+	*/*) dir=${item%/*} ;;
+	*) dir=. ;;
+	esac
+	[ "$dir" ] || dir=/
+	noext=$item
+	case $base in *.*) noext=${item%.*} ;; esac
+	base_noext=$base
+	case $base in *.*) base_noext=${base%.*} ;; esac
+	out=${template//"{}"/$'\x01'}
+	out=${out//"{/}"/$'\x02'}
+	out=${out//"{//}"/$'\x03'}
+	out=${out//"{.}"/$'\x04'}
+	out=${out//"{/.}"/$'\x05'}
+	out=${out//$'\x01'/$item}
+	out=${out//$'\x02'/$base}
+	out=${out//$'\x03'/$dir}
+	out=${out//$'\x04'/$noext}
+	out=${out//$'\x05'/$base_noext}
+	RENDERED=$out
 }
 
 usage() {
@@ -200,13 +237,51 @@ log_dir=${log%/*}
 
 [ "$fresh" -eq 1 ] && rm -f -- "$log"
 
-resume_args=()
-[ -f "$log" ] && resume_args=(--resume-failed)
+# parallel's joblog truncates an existing file unless the path starts with
+# '+', and append mode does not write the header when it creates the file.
+# batch-run owns that one header line, then appends every run.
+resuming=0
+if [ -s "$log" ]; then
+	resuming=1
+else
+	printf 'Seq\tHost\tStarttime\tJobRuntime\tSend\tReceive\tExitval\tSignal\tCommand\n' >"$log"
+fi
+
+# Resume keyed on the rendered command: items the joblog already records as
+# succeeded (last row wins) are dropped from the stream before parallel sees
+# them. parallel's own --resume-failed matches by input position, which is
+# only correct for an unchanged stream — it mis-skips shards sharing a log
+# and items added or moved between runs.
+if [ "$resuming" -eq 1 ]; then
+	declare -A done_cmd=()
+	while IFS= read -r command; do
+		[ -n "$command" ] && done_cmd[$command]=1
+	done < <(
+		awk -F'\t' '$1 ~ /^[0-9]+$/ { last[$9] = ($7 == 0) }
+			END { for (c in last) if (last[c]) print c }' "$log"
+	)
+	if [ "$nul" -eq 1 ]; then
+		: >"$input.sel"
+		while IFS= read -r -d '' item; do
+			render "$*" "$item"
+			[ -n "${done_cmd[$RENDERED]-}" ] || printf '%s\0' "$item"
+		done <"$input" >"$input.sel"
+		mv -f -- "$input.sel" "$input"
+	else
+		: >"$input.sel"
+		while IFS= read -r item || [ -n "$item" ]; do
+			[ -n "$item" ] || continue
+			render "$*" "$item"
+			[ -n "${done_cmd[$RENDERED]-}" ] || printf '%s\n' "$item"
+		done <"$input.lines" >"$input.sel"
+		mv -f -- "$input.sel" "$input.lines"
+	fi
+fi
 
 start=0
 [ -f "$log" ] && start=$(wc -l <"$log")
 status=0
-parallel --will-cite --tag --joblog "$log" ${resume_args[@]+"${resume_args[@]}"} \
+parallel --will-cite --tag --joblog "+$log" \
 	--jobs "$jobs" --delay "$delay" \
 	${read_args[@]+"${read_args[@]}"} -- "$@" || status=$?
 [ "$status" -ne 255 ] || die "GNU parallel itself failed (exit 255)"
