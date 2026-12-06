@@ -6,15 +6,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-__all__ = [
-    "DEFAULT_CONFIG_PATH",
-    "as_bool",
-    "as_path",
-    "load",
-    "pick",
-    "resolve",
-    "resolve_worker_proxy",
-]
+__all__ = ["DEFAULT_CONFIG_PATH", "as_bool", "as_path", "load", "pick", "resolve"]
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "pkit" / "config.toml"
 
@@ -74,19 +66,6 @@ def resolve[T](data: dict[str, Any], section: str, defaults: dict[str, T]) -> di
         )
         for key, default in defaults.items()
     }
-
-
-def resolve_worker_proxy(
-    explicit: str | None,
-    tool_value: str | None,
-    global_value: str,
-) -> str:
-    """Resolve worker_proxy: explicit non-None wins (even '' to opt out);
-    otherwise non-empty tool_value inherits/overrides global_value.
-    """
-    if explicit is not None:
-        return explicit
-    return tool_value or global_value
 
 
 def as_path(value: Any) -> Path:

@@ -30,6 +30,7 @@ import pytest
 from pkit import archive
 from pkit.archive.cas import Entry, Hashes, hash_file
 from pkit.archive.remote import RemoteFile, Status
+from pkit.lib import Closeable
 from pkit.lib.http import HttpClient, HttpError, Response
 from pkit.wayback.client import WaybackClient
 
@@ -150,12 +151,7 @@ class FakeHttpClient(HttpClient):
         return self._serve(self._take(method, url), url)
 
     def download(
-        self,
-        url: str,
-        dest: str | Path,
-        *,
-        resume: bool = False,
-        progress: bool | None = None,
+        self, url: str, dest: str | Path, *, downloader: str | None = None, progress=None
     ) -> Path:
         self.requests.append({"method": "GET", "url": url})
         response = self._serve(self._take("GET", url), url)
@@ -163,6 +159,9 @@ class FakeHttpClient(HttpClient):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(response.content)
         return path
+
+    def close(self) -> None:
+        pass
 
 
 class _Server(http.server.ThreadingHTTPServer):
@@ -309,7 +308,7 @@ class FakeRclone:
         return subprocess.CompletedProcess(list(args), 0, out, "")
 
 
-class FakeBackend:
+class FakeBackend(Closeable):
     """In-memory archive remote with the backend contract.
 
     copy() uploads by reading through the CAS symlinks and stores the bytes;
@@ -369,7 +368,9 @@ def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     A developer's real ~/.config/pkit/config.toml (and stray PKIT_HTTP_* /
     PKIT_WAYBACK_* env values) must never change test behavior: HttpClient
-    and WaybackClient read them on creation now.
+    and WaybackClient read them on creation now. aria2c is likewise pinned
+    off: a locally installed binary must not flip download tests onto the
+    aria2c path (tests that want it enable it explicitly).
 
     COLUMNS is pinned for the same reason: argparse wraps --help text to the
     terminal width (shutil.get_terminal_size()), and in a narrow interactive
@@ -382,12 +383,16 @@ def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("COLUMNS", "80")
     for key in (
         "PKIT_HTTP_WORKER_PROXY",
+        "PKIT_HTTP_DOWNLOADER",
         "PKIT_WAYBACK_HOST",
         "PKIT_WAYBACK_WORKER_PROXY",
         "PKIT_META_WORKER_PROXY",
         "PKIT_META_PLUGINS_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
+    # aria2c pinned off the same way — the module-local which() binding, so
+    # the real shutil.which stays intact for every other user.
+    monkeypatch.setattr("pkit.lib.aria2c.which", lambda name: None)
 
 
 @pytest.fixture
@@ -485,7 +490,7 @@ def patch_save_url(monkeypatch):
 
 
 @pytest.fixture
-def client() -> WaybackClient:
+def client() -> Generator[WaybackClient]:
     """SDK client with a fake transport and the lock disabled."""
     c = WaybackClient(
         api_key="test-key",
@@ -494,7 +499,8 @@ def client() -> WaybackClient:
         timeout=0.1,
         http=FakeHttpClient(),
     )
-    return c
+    yield c
+    c.close()
 
 
 @pytest.fixture
@@ -516,9 +522,9 @@ def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def added(repo: Path) -> Hashes:
+def added(repo: Path, db_path: Path) -> Hashes:
     """The repo tree ingested through the SDK; returns its Hashes."""
-    archive.add(repo / "manga")
+    archive.add(repo / "manga", db_path=db_path)
     return hash_file(repo / "manga" / "v1.cbz")  # the link now points at the object
 
 
@@ -543,30 +549,7 @@ def install_backend(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeBacken
 
     def _install(**kwargs: Any) -> FakeBackend:
         backend = FakeBackend(**kwargs)
-        monkeypatch.setattr(
-            "pkit.archive._list_remote",
-            lambda remote, *, client=None: backend.list(),
-        )
-        monkeypatch.setattr(
-            "pkit.archive._verify_location",
-            lambda location, want, *, client=None: backend.verify(location, want),
-        )
-        monkeypatch.setattr(
-            "pkit.archive._fetch_location",
-            lambda location, dest, *, client=None, http=None, progress=None: backend.fetch(
-                location, dest, progress=progress
-            ),
-        )
-        monkeypatch.setattr(
-            "pkit.archive.rclone_backend.copy_to_remote",
-            lambda prefix, root, entries, *, timeout=None: list(backend.copy(root, entries)),
-        )
-        monkeypatch.setattr(
-            "pkit.archive.wayback_backend.copy_wayback",
-            lambda prefix, entries, *, base_url="", stage="", client=None: backend.copy(
-                Path("."), entries
-            ),
-        )
+        monkeypatch.setattr("pkit.archive._backend", lambda remote: backend)
         return backend
 
     return _install

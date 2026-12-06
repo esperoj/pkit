@@ -1,27 +1,26 @@
 """Wayback Machine SDK client.
 
 This module is library-only. It should not know stdout/stderr or exit codes.
-Success returns structured dataclasses; failure raises shared pkit errors
-(ValueError for bad input/auth, TransientError for retryable 429/5xx/network/
-timeouts, WaybackError for permanent SPN2 failures).
+Success returns structured dataclasses; failure raises typed exceptions.
 All HTTP goes through pkit.lib.http so the whole toolkit shares one
 session, timeout and error type. A mirror host ([wayback] host) is
 applied here: API endpoints are https://{host}{path}, and results are
-rewritten back to the canonical https://web.archive.org/... form.
+rewritten back to the canonical https://web.archive.org/... form. The
+transport (the shared worker proxy) stays HttpClient's concern.
 """
 
 import fcntl
 import tempfile
 import time
 from collections.abc import Sequence
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from pkit.lib import PkitError, TransientError, config
-from pkit.lib.http import HttpClient, HttpError, http_is_auth, http_is_transient
+from pkit.lib import Closeable, config
+from pkit.lib.http import HttpClient, HttpError
 
 BASE_URL = "https://web.archive.org"
 # The canonical host is the default: a mirror is opt-in per machine
@@ -48,8 +47,28 @@ SUBMIT_SETTLE_TIME = 1.0
 CDX_FIELDS = "original,timestamp,digest,statuscode,mimetype"
 
 
-class WaybackError(PkitError):
-    """Permanent Wayback Machine SDK failure (missing job_id, failed job, 4xx)."""
+class WaybackError(Exception):
+    """Base exception for Wayback Machine SDK errors."""
+
+
+class InputError(WaybackError):
+    """Raised when the caller provides invalid input."""
+
+
+class AuthError(WaybackError):
+    """Raised when authentication or authorization fails."""
+
+
+class RateLimitError(WaybackError):
+    """Raised when the remote service rate-limits the request."""
+
+
+class JobTimeoutError(WaybackError):
+    """Raised when job polling or queue waiting times out."""
+
+
+class JobFailedError(WaybackError):
+    """Raised when an SPN2 save job fails on the server."""
 
 
 @dataclass(frozen=True)
@@ -87,13 +106,15 @@ class CdxCapture:
     mimetype: str
 
 
-def _wayback_error(exc: HttpError) -> Exception:
-    """Map one transport failure onto shared pkit error semantics."""
-    if http_is_transient(exc):
-        return TransientError(str(exc))
-    if http_is_auth(exc):
-        return ValueError(f"HTTP {exc.status_code}: {exc.body}")
-    message = f"HTTP {exc.status_code}: {exc.body}" if exc.status_code is not None else str(exc)
+def _wayback_error(exc: HttpError) -> WaybackError:
+    """Map one transport failure onto the SDK's typed exceptions."""
+    if exc.status_code is None:
+        return WaybackError(str(exc))
+    message = f"HTTP {exc.status_code}: {exc.body}"
+    if exc.status_code in {401, 403}:
+        return AuthError(message)
+    if exc.status_code == 429:
+        return RateLimitError(message)
     return WaybackError(message)
 
 
@@ -102,7 +123,7 @@ def distinct_captures(captures: Sequence[CdxCapture]) -> list[CdxCapture]:
 
     CDX rows arrive oldest first, so the first row per key is the earliest
     capture of that payload — one row per version that actually exists in
-    the archive.
+    the archive, the way `pkit wayback cdx list` presents it.
     """
     seen: dict[tuple[str, str], CdxCapture] = {}
     for capture in captures:
@@ -110,24 +131,13 @@ def distinct_captures(captures: Sequence[CdxCapture]) -> list[CdxCapture]:
     return list(seen.values())
 
 
-def _wayback_settings() -> tuple[dict[str, str], str]:
-    """Resolved [wayback] settings and the global [http] worker_proxy."""
-    data = config.load()
-    wb = config.resolve(
-        data,
-        "wayback",
-        {
-            "host": DEFAULT_HOST,
-            "worker_proxy": "",
-            "access_key": "",
-            "secret_key": "",
-        },
-    )
-    http_cfg = config.resolve(data, "http", {"worker_proxy": ""})
-    return wb, http_cfg["worker_proxy"]
+def _wayback_settings() -> dict[str, Any]:
+    """The [wayback] section (host, worker_proxy, credential fallbacks)."""
+    section = config.load().get("wayback")
+    return section if isinstance(section, dict) else {}
 
 
-class WaybackClient:
+class WaybackClient(Closeable):
     """Client for Wayback Machine APIs.
 
     This client is intentionally synchronous and simple. It can later grow
@@ -146,24 +156,32 @@ class WaybackClient:
         timeout: float | None = 120.0,
         http: HttpClient | None = None,
     ) -> None:
-        wb, global_proxy = _wayback_settings()
+        section = _wayback_settings()
         self.api_key = (
             api_key
             if api_key is not None
-            else (config.pick(ENV_ACCESS_KEY, wb["access_key"], None) or None)
+            else config.pick(ENV_ACCESS_KEY, section.get("access_key"), None)
         )
         self.api_secret = (
             api_secret
             if api_secret is not None
-            else (config.pick(ENV_SECRET_KEY, wb["secret_key"], None) or None)
+            else config.pick(ENV_SECRET_KEY, section.get("secret_key"), None)
         )
-        chosen = str(host if host is not None else wb["host"])
+        configured_host = config.pick("PKIT_WAYBACK_HOST", section.get("host"), DEFAULT_HOST)
+        chosen = str(host if host is not None else configured_host)
         self.host = DEFAULT_HOST if not chosen or chosen.lower() == DEFAULT_HOST else chosen
-        self.worker_proxy = config.resolve_worker_proxy(
-            worker_proxy, wb["worker_proxy"], global_proxy
-        )
+        if worker_proxy is None:
+            configured_proxy = config.pick(
+                "PKIT_WAYBACK_WORKER_PROXY", section.get("worker_proxy"), None
+            )
+            # Empty/unset inherits the global [http] worker proxy through
+            # HttpClient (None); an explicit "" opts out.
+            self.worker_proxy = str(configured_proxy) if configured_proxy else None
+        else:
+            self.worker_proxy = str(worker_proxy)
         self.lock_file = DEFAULT_LOCK_FILE if lock_file is None else lock_file
         self.timeout = timeout
+        self._owns_http = http is None
         if http is None:
             headers = {"Accept": "application/json"}
             if self.api_key and self.api_secret:
@@ -174,6 +192,11 @@ class WaybackClient:
                 worker_proxy=self.worker_proxy,
             )
         self._http = http
+
+    def close(self) -> None:
+        """Close the underlying HTTP session if owned by this client."""
+        if self._owns_http:
+            self._http.close()
 
     def _endpoint(self, path: str) -> str:
         """The endpoint on the configured host (canonical by default)."""
@@ -191,14 +214,15 @@ class WaybackClient:
         url = self._endpoint(path)
         request_timeout = self.timeout if timeout is None else timeout
         try:
-            with closing(self._http.request(method, url, data=data, timeout=request_timeout)) as response:
-                try:
-                    payload = response.json()
-                except ValueError:
-                    return {"raw_response": response.text}
-                return payload if isinstance(payload, dict) else {"data": payload}
+            response = self._http.request(method, url, data=data, timeout=request_timeout)
         except HttpError as exc:
             raise _wayback_error(exc) from exc
+
+        try:
+            payload = response.json()
+        except ValueError:
+            return {"raw_response": response.text}
+        return payload if isinstance(payload, dict) else {"data": payload}
 
     @contextmanager
     def _locked(self):
@@ -220,7 +244,7 @@ class WaybackClient:
         deadline = time.monotonic() + QUEUE_WAIT_TIMEOUT
         while True:
             if time.monotonic() >= deadline:
-                raise TransientError("Timeout waiting for SPN2 queue availability.")
+                raise JobTimeoutError("Timeout waiting for SPN2 queue availability.")
             try:
                 payload = self._request("GET", f"/save/status/user?_t={int(time.time())}")
                 available = payload.get("available", 0)
@@ -230,7 +254,7 @@ class WaybackClient:
                     available = 0
                 if available >= QUEUE_MIN_AVAILABLE:
                     return
-            except (PkitError, ValueError):
+            except WaybackError:
                 # If the availability endpoint is unavailable or unauthorized,
                 # proceed and let the actual save endpoint return the real error.
                 return
@@ -253,20 +277,20 @@ class WaybackClient:
         deadline = time.monotonic() + JOB_POLL_TIMEOUT
         while True:
             if time.monotonic() >= deadline:
-                raise TransientError(f"Timeout polling job {job_id}.")
+                raise JobTimeoutError(f"Timeout polling job {job_id}.")
             response = self._request("GET", f"/save/status/{job_id}")
             status = response.get("status")
             if status == "success":
                 timestamp = str(response.get("timestamp") or "")
                 if not timestamp:
-                    raise WaybackError(f"SPN2 job {job_id} succeeded without timestamp")
+                    raise JobFailedError(f"SPN2 job {job_id} succeeded without timestamp")
                 original_url = response.get("original_url", url)
                 return f"{BASE_URL}/web/{timestamp}id_/{original_url}"
             if status == "pending":
                 time.sleep(JOB_POLL_INTERVAL)
                 continue
             detail = response.get("error") or response.get("message") or status or "unknown status"
-            raise WaybackError(f"SPN2 job {job_id} failed: {detail!r}")
+            raise JobFailedError(f"SPN2 job {job_id} failed: {detail!r}")
 
     def save_url(
         self,
@@ -277,7 +301,7 @@ class WaybackClient:
         """Save one URL using the Wayback Machine SPN2 API."""
         opts = opts or SaveOptions()
         if not url:
-            raise ValueError("No target URL provided.")
+            raise InputError("No target URL provided.")
         job_id = self._submit_save_job(url, opts)
         archive_url = self._poll_save_job(url, job_id)
         return SaveResult(
@@ -299,7 +323,7 @@ class WaybackClient:
         is the closest thing Wayback has to a folder listing. No auth needed.
         """
         if not url:
-            raise ValueError("No target URL provided.")
+            raise InputError("No target URL provided.")
         params = {"url": url, "matchType": match_type, "output": "json", "fl": CDX_FIELDS}
         if limit is not None:
             params["limit"] = str(limit)

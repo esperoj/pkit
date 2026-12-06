@@ -1,23 +1,15 @@
 """Language policy for Wikidata plans: tags, fallbacks, titles, and i18n.
 
-extract.py decodes claim values and provides tag/text primitives; this module
-decides how labels, monolingual text, and descriptions fall back per plan.
+extract.py decodes claim values; this module decides which language tag
+matches which display language and how labels, monolingual text, and
+descriptions fall back. Plans declare the properties that carry an item's
+language (P103/P407) and its own text (P1559/P1476), so the client stays
+free of per-model knowledge.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
-
-from pkit.meta.wikidata.extract import (
-    PRIMARY_LANGS,
-    EntityView,
-    extract_item_ids,
-    matches_lang,
-    monolingual_map,
-    normalize_lang,
-    pick_text,
-    text_map,
-)
+from typing import Any, Protocol
 
 __all__ = [
     "LANG_QIDS",
@@ -31,6 +23,26 @@ __all__ = [
     "pick_text",
 ]
 
+PRIMARY_LANGS = ("en", "vi", "zh")
+_LANG_TAGS: dict[str, tuple[str, ...]] = {
+    "zh": (
+        "zh-hans",
+        "zh-cn",
+        "zh",
+        "zh-sg",
+        "zh-hant",
+        "zh-tw",
+        "zh-hk",
+        "zh-mo",
+        "zh-classical",
+        "lzh",
+        "yue",
+        "zh-yue",
+    ),
+    "en": ("en", "en-gb", "en-us"),
+    "vi": ("vi",),
+}
+_ZH_ALIASES = frozenset({*_LANG_TAGS["zh"], "cmn", "wuu"})
 LANG_QIDS: dict[str, str] = {
     "Q1860": "en",  # English
     "Q9199": "vi",  # Vietnamese
@@ -62,6 +74,98 @@ LANG_QIDS: dict[str, str] = {
 }
 
 
+class _View(Protocol):
+    """The slice of EntityView the language rules need.
+
+    Members are read-only: EntityView is a frozen dataclass, and frozen
+    attributes cannot satisfy read-write protocol members.
+    """
+
+    @property
+    def raw(self) -> dict[str, Any]: ...
+
+    @property
+    def lang(self) -> str: ...
+
+    @property
+    def orig_lang(self) -> str: ...
+
+
+def normalize_lang(code: str) -> str:
+    tag = code.strip().lower().replace("_", "-")
+    if not tag:
+        return ""
+    if tag in _ZH_ALIASES or tag.startswith("zh-"):
+        return "zh"
+    if tag == "en" or tag.startswith("en-"):
+        return "en"
+    if tag == "vi" or tag.startswith("vi-"):
+        return "vi"
+    return tag
+
+
+def matches_lang(raw_code: str, wanted: str) -> bool:
+    """True when a wire language tag belongs to the wanted display language."""
+    code = raw_code.strip().lower().replace("_", "-")
+    if not code:
+        return False
+    if wanted in _LANG_TAGS:
+        return code in _LANG_TAGS[wanted] or code.startswith(f"{wanted}-")
+    target = wanted.lower()
+    return code == target or code.startswith(f"{target}-")
+
+
+def _tags_for(lang: str, available: Iterable[str]) -> list[str]:
+    if lang in _LANG_TAGS:
+        return list(_LANG_TAGS[lang])
+    tags = [lang]
+    base, sep, _ = lang.partition("-")
+    if sep and base:
+        tags.append(base)
+    prefix = f"{base or lang}-"
+    tags.extend(sorted(key for key in available if key.startswith(prefix) and key not in tags))
+    return tags
+
+
+def _exact_from_layers(layers: Sequence[Mapping[str, str]], lang: str) -> str:
+    available = {key for layer in layers for key in layer}
+    for tag in _tags_for(lang, available):
+        for layer in layers:
+            value = layer.get(tag)
+            if value:
+                return value
+    return ""
+
+
+def pick_text(
+    layers: Sequence[Mapping[str, str]],
+    *,
+    lang: str,
+    fallback: bool = True,
+    orig_lang: str = "",
+) -> str:
+    """Pick text from ordered label/text layers for lang.
+
+    Without fallback only lang and its regional tags match. With fallback
+    the order is lang, en, vi, zh, orig_lang, then any available value.
+    """
+    if not fallback:
+        return _exact_from_layers(layers, lang)
+    order: list[str] = []
+    for cand in (lang, *PRIMARY_LANGS, orig_lang):
+        if cand and cand not in order:
+            order.append(cand)
+    for cand in order:
+        hit = _exact_from_layers(layers, cand)
+        if hit:
+            return hit
+    for layer in layers:
+        for value in layer.values():
+            if value:
+                return value
+    return ""
+
+
 def _tracked_langs(orig_lang: str) -> tuple[str, ...]:
     langs = list(PRIMARY_LANGS)
     if orig_lang and orig_lang not in PRIMARY_LANGS:
@@ -69,10 +173,12 @@ def _tracked_langs(orig_lang: str) -> tuple[str, ...]:
     return tuple(sorted(langs))
 
 
-def description() -> Callable[[EntityView], str]:
+def description() -> Callable[[_View], str]:
     """Extract an entity's description in the view language."""
 
-    def _extract(view: EntityView) -> str:
+    def _extract(view: _View) -> str:
+        from pkit.meta.wikidata.extract import text_map
+
         return pick_text(
             (text_map(view.raw.get("descriptions")),),
             lang=view.lang,
@@ -84,7 +190,15 @@ def description() -> Callable[[EntityView], str]:
 
 @dataclass(frozen=True)
 class LanguageRule:
-    """One plan's language detection and display-text policy."""
+    """One plan's language detection and display-text policy.
+
+    code_prop points at language items (their P424/P305/P218 code names the
+    language). text_prop is the monolingual-text claim that names the item
+    and tags its own language. text_key is the extra["i18n"] key ("name"
+    for people, "title" for works). label_props lists claim properties whose
+    item references are rendered as labels, so callers can warm them in one
+    batch before extracting.
+    """
 
     code_prop: str
     text_prop: str
@@ -92,19 +206,23 @@ class LanguageRule:
     label_props: tuple[str, ...] = ()
     monolingual_first: bool = False
 
-    def _layers(self, view: EntityView) -> tuple[Mapping[str, str], ...]:
+    def _layers(self, view: _View) -> tuple[Mapping[str, str], ...]:
+        from pkit.meta.wikidata.extract import monolingual_map, text_map
+
         labels = text_map(view.raw.get("labels"))
         monolingual = monolingual_map(view.raw, self.text_prop)
         if self.monolingual_first:
             return (monolingual, labels)
         return (labels, monolingual)
 
-    def title(self, view: EntityView) -> str:
+    def title(self, view: _View) -> str:
         """The item's main text: title for works, name for people."""
         return pick_text(self._layers(view), lang=view.lang, orig_lang=view.orig_lang)
 
-    def i18n(self, view: EntityView) -> dict[str, Any]:
+    def i18n(self, view: _View) -> dict[str, Any]:
         """extra["i18n"] for en, vi, zh, plus orig_lang when outside those."""
+        from pkit.meta.wikidata.extract import text_map
+
         layers = self._layers(view)
         descriptions = text_map(view.raw.get("descriptions"))
         i18n: dict[str, dict[str, str]] = {}
@@ -135,7 +253,15 @@ def detect_orig_lang(
     *,
     resolve_codes: Callable[[Sequence[str]], list[str]],
 ) -> str:
-    """The item's original language when unambiguous, else ''."""
+    """The item's original language when unambiguous, else ''.
+
+    Language items come from rule.code_prop; their P424/P305/P218 codes are
+    resolved by resolve_codes (the client batches that lookup). When no
+    language item is linked, the monolingual text tags on rule.text_prop
+    are used instead.
+    """
+    from pkit.meta.wikidata.extract import extract_item_ids, monolingual_map
+
     qids = extract_item_ids(entity, rule.code_prop)
     if qids:
         codes = resolve_codes(qids)

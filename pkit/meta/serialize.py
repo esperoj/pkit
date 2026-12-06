@@ -4,7 +4,7 @@ import json
 from dataclasses import fields
 from typing import Any
 
-from pkit.meta.models import MODEL_BY_NAME, Record
+from pkit.meta.models import RECORD_TYPES, Record
 
 __all__ = ["from_dict", "from_json"]
 
@@ -13,7 +13,7 @@ def from_dict(data: dict[str, Any]) -> Record:
     record_type = data.get("type")
     if not isinstance(record_type, str) or not record_type:
         raise ValueError("record data must contain a string 'type'")
-    cls = MODEL_BY_NAME.get(record_type)
+    cls = RECORD_TYPES.get(record_type)
     if cls is None:
         raise ValueError(f"unknown record type: {record_type}")
     allowed = {f.name for f in fields(cls)}

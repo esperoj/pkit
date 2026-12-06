@@ -9,23 +9,28 @@ scripts and any other project:
     from pkit.lib import rclone
 
     rows = rclone.lsjson("ia:bucket/prefix")
+    rclone.delete("pkit-archive:", min_age="35d")
 
-Errors follow the lib convention — exit code 5 raises pkit.lib.TransientError
-and shell.CommandNotFound passes through untouched.
+Errors follow the lib convention — callers map these onto their own
+taxonomy. shell.CommandNotFound (rclone not installed) passes through
+untouched, like any other missing binary.
 """
 
 import json
 from collections.abc import Sequence
 from pathlib import Path
 
-from pkit.lib import PkitError, TransientError, shell
+from pkit.lib import shell
 
 __all__ = [
     "RCLONE",
     "NotFoundError",
     "RcloneError",
+    "TransientError",
     "copy_files",
     "copyto",
+    "delete",
+    "list_paths",
     "lsjson",
     "run",
     "statjson",
@@ -36,7 +41,7 @@ _NOT_FOUND = (3, 4)
 _TRANSIENT = (5,)
 
 
-class RcloneError(PkitError):
+class RcloneError(Exception):
     """rclone exited non-zero, other than not-found or transient."""
 
     def __init__(self, message: str, *, returncode: int | None = None, stderr: str = "") -> None:
@@ -49,12 +54,16 @@ class NotFoundError(RcloneError):
     """rclone found no such file or directory (exit 3 or 4)."""
 
 
-def _map(exc: shell.ShellError) -> PkitError:
-    """One shell failure onto the error it means."""
+class TransientError(RcloneError):
+    """A retry-able rclone failure (exit 5): retry later."""
+
+
+def _map(exc: shell.ShellError) -> RcloneError:
+    """One shell failure onto the rclone error it means."""
     if exc.returncode in _NOT_FOUND:
         return NotFoundError(str(exc), returncode=exc.returncode, stderr=exc.stderr)
     if exc.returncode in _TRANSIENT:
-        return TransientError(str(exc))
+        return TransientError(str(exc), returncode=exc.returncode, stderr=exc.stderr)
     return RcloneError(str(exc), returncode=exc.returncode, stderr=exc.stderr)
 
 
@@ -129,3 +138,25 @@ def copy_files(
         ],
         timeout=timeout,
     )
+
+
+def list_paths(prefix: str, *, min_age: str = "", timeout: float | None = None) -> list[str]:
+    """Relative file paths under a prefix, optionally older than min_age."""
+    args = ["lsf", "--recursive", "--files-only"]
+    if min_age:
+        args.append(f"--min-age={min_age}")
+    args.append(prefix)
+    return [line for line in run(args, timeout=timeout).splitlines() if line]
+
+
+def delete(
+    prefix: str, *, min_age: str = "", dry_run: bool = False, timeout: float | None = None
+) -> None:
+    """Delete files under a prefix, optionally only older than min_age."""
+    args = ["delete"]
+    if dry_run:
+        args.append("--dry-run")
+    if min_age:
+        args.append(f"--min-age={min_age}")
+    args.append(prefix)
+    run(args, timeout=timeout)

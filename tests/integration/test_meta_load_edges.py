@@ -14,56 +14,59 @@ from wikidata_entities import _item_stmt, _str_stmt, entity, text_entity
 from pkit.meta import load
 from pkit.meta.db import MetaDB
 from pkit.meta.models import Person, Text
-from pkit.meta.source import Fetched
+from pkit.meta.source import LinkRef, Plan, Prepared
 from pkit.meta.wikidata import API_URL, WikidataSource
 
 # --- the fake source ----------------------------------------------------------
 
 
 class FakeSource:
-    """Source protocol on plain dicts returning Fetched directly."""
+    """Source protocol on plain dicts: fetch is a table lookup, plans are data."""
 
     name = "fake"
 
-    def __init__(self, items: dict, *, allow_person: bool = True, link_model=Person) -> None:
+    def __init__(self, items: dict, plans: tuple[Plan, ...]) -> None:
         self.items = items
-        self.allow_person = allow_person
-        self.link_model = link_model
+        self.plans = plans
+
+    def close(self):
+        return None
 
     def match(self, url: str):
         return url.removeprefix("fake:") if url.startswith("fake:") else None
 
-    def fetch(self, key, *, expected=None, lang="auto") -> Fetched | None:
-        item = self.items.get(key)
-        if item is None:
-            return None
-        if expected is Person and not self.allow_person:
-            return None
-        model = (
-            expected
-            if expected is not None
-            else {"text": Text, "person": Person}.get(item.get("shape"))
-        )
-        if model is None:
-            raise ValueError(f"unsupported fake item {key!r}")
-        if model is Text:
-            return Fetched(
-                model=Text,
-                key=item.get("id", ""),
-                fields={"title": item.get("title", ""), "extra": item.get("extra", {})},
-                links={"author_ids": (self.link_model, item.get("authors", []))},
-            )
-        return Fetched(
+    def fetch(self, key, *, expected=None, lang="auto"):
+        return self.items.get(key)
+
+
+def fake_plans(*, person_plan: bool = True, link_model=Person) -> tuple[Plan, ...]:
+    """A Text plan whose author links can point at anything."""
+    text = Plan(
+        model=Text,
+        when=lambda item: item.get("shape") == "text",
+        key=lambda item: item.get("id", ""),
+        fields={
+            "title": lambda item: item.get("title", ""),
+            "extra": lambda item: item.get("extra", {}),
+        },
+        links={"author_ids": LinkRef(lambda item: item.get("authors", []), model=link_model)},
+    )
+    plans: tuple[Plan, ...] = (text,)
+    if person_plan:
+        person = Plan(
             model=Person,
-            key=item.get("id", ""),
-            fields={"name": item.get("name", "")},
+            when=lambda item: item.get("shape") == "person",
+            key=lambda item: item.get("id", ""),
+            fields={"name": lambda item: item.get("name", "")},
         )
+        plans = (text, person)
+    return plans
 
 
 @pytest.fixture
 def fake_source(monkeypatch):
-    def _install(items: dict, *, allow_person: bool = True, link_model=Person) -> FakeSource:
-        source = FakeSource(items, allow_person=allow_person, link_model=link_model)
+    def _install(items: dict, plans: tuple[Plan, ...] | None = None) -> FakeSource:
+        source = FakeSource(items, plans if plans is not None else fake_plans())
         monkeypatch.setattr(load, "SOURCES", (lambda: source,))
         return source
 
@@ -118,7 +121,7 @@ def test_load_unshapable_link_child_is_skipped(fake_source, db_path):
         "Q1": {"shape": "text", "id": "Q1", "title": "T", "authors": ["Q2"]},
         "Q2": {"shape": "alien", "id": "Q2"},
     }
-    fake_source(items, allow_person=False)
+    fake_source(items, fake_plans(person_plan=False))
 
     assert load.load("fake:Q1", db_path=db_path) == 1
 
@@ -323,6 +326,28 @@ def test_wikidata_match_url_forms():
     assert src.match("https://example.com/Q1") is None
 
 
+def test_wikidata_source_owns_and_closes_its_client(monkeypatch):
+    lifecycle = []
+
+    class OwnedClient:
+        def __init__(self, **kwargs):
+            lifecycle.append("created")
+
+        def request(self, method, url, **kwargs):
+            lifecycle.append("request")
+            return type("R", (), {"json": lambda self: {"entities": {}}})()
+
+        def close(self):
+            lifecycle.append("closed")
+
+    monkeypatch.setattr("pkit.meta.wikidata.client.HttpClient", OwnedClient)
+
+    with WikidataSource() as src:
+        assert src.fetch("Q42") is None  # missing entity: client created, used, closed
+
+    assert lifecycle == ["created", "request", "closed"]
+
+
 def test_wikidata_source_worker_proxy_inherits_override_and_opts_out(monkeypatch):
     created = []
 
@@ -330,20 +355,53 @@ def test_wikidata_source_worker_proxy_inherits_override_and_opts_out(monkeypatch
         def __init__(self, **kwargs):
             created.append(kwargs["worker_proxy"])
 
+        def close(self):
+            return None
+
     monkeypatch.setattr("pkit.meta.wikidata.client.HttpClient", RecordingClient)
 
     caller_proxy = "https://caller.example/?url="
     for source, expected in (
-        (WikidataSource(), ""),
+        (WikidataSource(), None),
         (WikidataSource(worker_proxy=caller_proxy), caller_proxy),
         (WikidataSource(worker_proxy=""), ""),
     ):
-        source._client()
+        with source as src:
+            src._client()
         assert created[-1] == expected
 
     monkeypatch.setenv("PKIT_META_WORKER_PROXY", "https://meta.example/?url=")
-    WikidataSource()._client()
+    with WikidataSource() as src:
+        src._client()
     assert created[-1] == "https://meta.example/?url="
+
+
+def test_load_reuses_prepared_plan_and_values(fake_source, db_path, monkeypatch):
+    """A Source returning Prepared is neither re-selected nor re-extracted."""
+
+    def explode(item):
+        raise AssertionError("load re-ran a plan extractor")
+
+    text = Plan(
+        model=Text,
+        when=lambda item: True,
+        key=explode,
+        fields={"title": explode},
+        links={"author_ids": LinkRef(explode)},
+    )
+    source = FakeSource({}, (text,))
+    source.fetch = lambda key, **kwargs: Prepared(
+        plan=text,
+        key="",  # empty canonical key falls back to the requested key
+        fields={"title": "Prepared"},
+        links={"author_ids": []},
+    )
+    monkeypatch.setattr(load, "SOURCES", (lambda: source,))
+
+    assert load.load("fake:Q1", db_path=db_path) == 1
+
+    record = _text_by_source_id(db_path, "Q1")
+    assert record.title == "Prepared"
 
 
 def test_wikidata_invalid_json_raises_type_error(wikidata, db_path):
@@ -378,11 +436,11 @@ def test_wikidata_source_caches_fetches(wikidata):
     wikidata.enqueue(json={"entities": {"Q42": entity()}})
     wikidata.enqueue(json={"entities": {}})
 
-    src = WikidataSource(http=wikidata)
-    first = src.fetch("Q42")
-    second = src.fetch("Q42")  # cache hit
-    missing = src.fetch("Q99")  # answered once, marker cached
-    again = src.fetch("Q99")  # still cached
+    with WikidataSource(http=wikidata) as src:
+        first = src.fetch("Q42")
+        second = src.fetch("Q42")  # cache hit
+        missing = src.fetch("Q99")  # answered once, marker cached
+        again = src.fetch("Q99")  # still cached
 
     assert first is not None and second is not None
     assert missing is None and again is None

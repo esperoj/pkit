@@ -7,14 +7,12 @@ their magic: no shell strings, no attribute DSL, no piping language.
 import subprocess
 from collections.abc import Sequence
 
-from pkit.lib import PkitError
-
 __all__ = ["CommandNotFound", "ShellError", "run"]
 
 _STDERR_TAIL = 5
 
 
-class ShellError(PkitError):
+class ShellError(Exception):
     """A command exited non-zero or timed out."""
 
     def __init__(self, message: str, *, returncode: int | None = None, stderr: str = "") -> None:
@@ -23,8 +21,8 @@ class ShellError(PkitError):
         self.stderr = stderr
 
 
-class CommandNotFound(FileNotFoundError):
-    """The executable is not installed or not on PATH (an OSError -> exit 2)."""
+class CommandNotFound(ShellError):
+    """The executable is not installed or not on PATH."""
 
 
 def run(args: Sequence[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:

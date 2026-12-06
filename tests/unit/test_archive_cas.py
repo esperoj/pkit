@@ -169,11 +169,9 @@ def test_ingest_cross_device_falls_back_to_copy(tmp_path, monkeypatch):
     assert not list(cas.rglob(f".{SHA256}.*"))  # no staging leftovers
 
 
-def test_walk_files_skips_git_pkit_and_sorts(tmp_path):
+def test_walk_files_skips_git_and_sorts(tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "config").write_text("git")
-    (tmp_path / ".pkit").mkdir()
-    (tmp_path / ".pkit" / "manifest.json").write_text("{}")
     (tmp_path / "b").mkdir()
     (tmp_path / "b" / "y").write_bytes(b"y")
     (tmp_path / "a").write_bytes(b"a")
