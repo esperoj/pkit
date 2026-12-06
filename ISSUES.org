@@ -280,35 +280,6 @@ so remove batch-verify too
     instead of crashing =text=True=; the zip member list is sorted (zip
     stores directory-walk order, and the CI container's readdir order is
     not the dev box's).
-  - Follow-up (GH red, crow green — the stub modelled the intent, not the
-    tool; the self-hosted GH runner has real parallel, crow's containers
-    do not). Three findings. Real parallel starts every joblog with a
-    header row the stub never wrote, so three tests counted a data row
-    that only exists against the real binary. Worse: parallel's
-    =--resume-failed= matches jobs by sequence number — input position —
-    not by command (per its author), so shard 2/2 sharing shard 1/2's log
-    was skipped wholesale: 4 items, 0 run. batch-run now keys the resume
-    itself: the log's succeeded commands (last row wins) are filtered out
-    of the stream — rendered with the five documented replacement strings,
-    sentinel-phased after parallel's own definitions — before parallel sees
-    it, so shards, changed streams and shared logs are all correct, and
-    =--resume-failed= is never passed. The stub now writes the header,
-    renders the five strings, speaks =-0= and =--tag=, and skips by
-    position under =--resume-failed= like the real thing — crow CI sees
-    what GH sees. New tests pin it: the header line, a changed-stream
-    rerun (the exact mis-skip class), per-shard resume on the shared log,
-    a {/}-template resume, a NUL rerun, and =needs_parallel= (defined but
-    never used before) now gates a real-parallel contract class asserting
-    the header is written once across appends and ~--tag~ names the item.
-    Both CIs also install =parallel= now (GH workflow and crow both), so
-    the suite always exercises the real engine — the stub stays the
-    dev-machine fallback, and the asymmetry that hid this bug cannot
-    recur.
-  - Follow-up (one warning): the suite's only leaked resource —
-    =test_scripts.py='s datasette test used ~with sqlite3.connect(...)~ as
-    a context manager, which commits or rolls back but never closes; the
-    connection was GC'd under a later test's name on CI. Now
-    ~closing(sqlite3.connect(db))~.
 * DONE move readme.org in scripts into a docs in docs folder for consistency
   - =scripts/README.org= is now =docs/scripts.org= (rewritten for the
     current scripts: batch-run with ~--shard~, the find/verify/batch-run
@@ -538,10 +509,7 @@ Plan for this when v1
     eagerly import all three.
   - Tags: :cli: :perf: :python315:
 
-* DONE Update README.org philosophy, add Pragmatic value, and add AI Design Gate (and AGENTS.md)
-  - Done: README.org carries the Pragmatic (80/20) value, the scope note, the
-    refreshed architecture/boundaries, and the Design Gate section; =AGENTS.md=
-    mirrors the gate so agents read it first.
+* TODO Update README.org philosophy, add Pragmatic value, and add AI Design Gate (and AGENTS.md)
   - Rewrite =README.org= to be shorter and enforce the toolkit's actual boundaries.
   - Add *Pragmatic (80/20)* explicitly to Section 1 alongside Personal, Small-Scale,
     Simplicity, Longevity, Frugal, and Automation-First.
@@ -570,10 +538,7 @@ Plan for this when v1
       artificial branch coverage?
   - Tags: :docs: :philosophy: :ai-gate:
 
-* DONE Trim supporting repo ceremony and remove 100% coverage straitjacket
-  - Done: requirements.txt, .devcontainer/ and the =fail_under = 100= pin are
-    gone; the Makefile compiles only requirements-dev.txt and installs without a
-    constraint file; dependabot keeps github-actions and pip only.
+* TODO Trim supporting repo ceremony and remove 100% coverage straitjacket
   - Remove empty =requirements.txt=.
   - Update =Makefile=:
     - Remove =requirements.txt= generation and =-c requirements.txt= from =lock=, =upgrade=,
@@ -588,11 +553,7 @@ Plan for this when v1
   - Update =docs/workflow.org= to match removal of =requirements.txt=.
   - Tags: :cleanup: :packaging: :ci:
 
-* DONE Unify error model, remove Closeable boilerplate, and centralize worker_proxy resolution
-  - Done: =pkit/lib/errors.py= (PkitError/TransientError) with CommandNotFound as
-    an OSError, shared http_is_transient/http_is_auth, exit_code_for, and
-    resolve_worker_proxy in one place; rclone exit 5 raises the shared
-    TransientError; no Closeable anywhere.
+* TODO Unify error model, remove Closeable boilerplate, and centralize worker_proxy resolution
   - Unify errors in =pkit/lib/= (new =pkit/lib/errors.py= or in =pkit/lib/__init__.py=):
     - Define =PkitError(Exception)= as the base for operational errors, and
       =TransientError(PkitError)= for retry-safe temporary failures.
@@ -627,10 +588,7 @@ Plan for this when v1
     no-op =close()= behavior.
   - Tags: :lib: :errors: :config: :simplify:
 
-* DONE Replace aria2c wrapper and Progress plumbing with stdlib HTTP Range resume and inline TTY progress
-  - Done: the engine is gone; =HttpClient.download= streams with stdlib Range
-    resume (206 verified by Content-Range, 200 restart, 416 ignored when the
-    partial is complete) and inline throttled TTY progress.
+* TODO Replace aria2c wrapper and Progress plumbing with stdlib HTTP Range resume and inline TTY progress
   - Delete =pkit/lib/aria2c.py= and =tests/unit/test_lib_aria2c.py=.
   - Remove =Progress= from =pkit/lib/__init__.py= and remove =format_progress=,
     =progress_reporter=, =end_progress= from =pkit/lib/cli.py= (and their tests in
@@ -662,9 +620,7 @@ Plan for this when v1
     handling, partial file preservation on =resume=True=, and TTY stderr output.
   - Tags: :http: :resume: :frugal: :cleanup:
 
-* DONE Unify pkit wayback cdx and adopt shared error model in wayback
-  - Done: one =pkit wayback cdx= command ([--distinct] [--format tsv|csv|json])
-    over the shared errors; the per-format commands are gone.
+* TODO Unify pkit wayback cdx and adopt shared error model in wayback
   - Update =pkit/wayback/client.py=:
     - Replace the 6-class error hierarchy (=InputError=, =AuthError=, =RateLimitError=,
       =JobTimeoutError=, =JobFailedError=) with shared semantics:
@@ -691,9 +647,7 @@ Plan for this when v1
     =EXIT_TEMPFAIL= = 75).
   - Tags: :wayback: :cli: :errors:
 
-* DONE Decouple archive from meta/SQLite using repo-local .pkit/manifest.json and clean backends
-  - Done: the archive owns its repo-local plain-JSON =.pkit/manifest.json= and
-    imports nothing from =pkit.meta= (tests/unit/test_boundaries.py pins it).
+* TODO Decouple archive from meta/SQLite using repo-local .pkit/manifest.json and clean backends
   - *Invariant*: =pkit/archive= must NEVER import =pkit.meta= or =sqlite3=. Update
     =tests/unit/test_boundaries.py= so =ALLOWED["archive"] = frozenset({"pkit.version",
     "pkit.lib", "pkit.wayback"})=.
@@ -751,9 +705,7 @@ Plan for this when v1
     =test_archive_flow.py=, =test_cli_e2e.py=, =conftest.py=).
   - Tags: :archive: :preservation: :json: :resume: :refactor:
 
-* DONE Clean up pkit/meta: drop File, drop @record_model magic, fix load sync deletions, move gui to scripts/
-  - Done: plain frozen dataclasses, the File record and files migration are
-    gone, repo-dir load syncs deletions, and the GUI is =scripts/meta-gui=.
+* TODO Clean up pkit/meta: drop File, drop @record_model magic, fix load sync deletions, move gui to scripts/
   - Keep the 5 domain tables (=persons=, =texts=, =text_authors=, =software=, =videos=,
     =sounds=). Do NOT add =url= to =texts= yet.
   - Remove =File= from =pkit/meta/models.py=, remove =0001_files.sql= from
@@ -787,10 +739,7 @@ Plan for this when v1
     =Tableless= assertions, test deletion sync on repo load).
   - Tags: :meta: :models: :sqlite: :scripts: :cleanup:
 
-* DONE Simplify pkit/meta/source.py, load.py, and break wikidata circular import
-  - Done: the Fetched data contract replaces Plan/LinkRef/select_plan, the
-    load import loop is explicit state helpers, and the wikidata
-    extract<->language cycle is broken.
+* TODO Simplify pkit/meta/source.py, load.py, and break wikidata circular import
   - Keep =wikidata= inside =pkit/meta/= and keep =Source= cleanly extensible for future
     internal sources (articles, websites, etc.).
   - Unify =pkit/meta/source.py= onto one data contract:
@@ -817,9 +766,7 @@ Plan for this when v1
     (=FakeSource= now returns =Fetched= directly).
   - Tags: :meta: :wikidata: :source: :refactor:
 
-* DONE Rewrite docs/*.org for redesigned APIs and run full check
-  - Done: docs cover the cdx command, Fetched, the repo-local manifest and
-    the scripts' contracts; =make check= is green.
+* TODO Rewrite docs/*.org for redesigned APIs and run full check
   - Update =docs/archive.org=: document =.pkit/manifest.json= (no SQLite, no =meta= sync,
     =cwd= discovery), stdlib =Range= resume (=<cas>/tmp/<sha256>.part= + inline TTY
     progress), removal of =cleanup= (documented as =rclone delete --min-age=35d
