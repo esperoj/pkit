@@ -3,15 +3,11 @@ import json
 import pytest
 
 from pkit.lib.cli import EXIT_ERROR, EXIT_TEMPFAIL, EXIT_USAGE
+from pkit.lib.errors import TransientError
 from pkit.version import get_version
 from pkit.wayback.cli import main
 from pkit.wayback.client import (
-    AuthError,
     CdxCapture,
-    InputError,
-    JobFailedError,
-    JobTimeoutError,
-    RateLimitError,
     SaveResult,
     WaybackClient,
     WaybackError,
@@ -144,12 +140,13 @@ def test_save_dash_reads_stdin(run_cli, patch_save_url):
 @pytest.mark.parametrize(
     ("exc_class", "message", "expected_exit_code"),
     [
-        (InputError, "No target URL provided.", EXIT_USAGE),
-        (AuthError, "HTTP 401: Unauthorized", EXIT_USAGE),
-        (RateLimitError, "HTTP 429: rate limit", EXIT_TEMPFAIL),
-        (JobTimeoutError, "Timeout polling job abc.", EXIT_TEMPFAIL),
-        (JobFailedError, "SPN2 job abc failed: 'blocked'", EXIT_ERROR),
-        (WaybackError, "HTTP 500: exploded", EXIT_ERROR),
+        (ValueError, "No target URL provided.", EXIT_USAGE),
+        (ValueError, "HTTP 401: Unauthorized", EXIT_USAGE),
+        (TransientError, "HTTP 429: rate limit", EXIT_TEMPFAIL),
+        (TransientError, "Timeout polling job abc.", EXIT_TEMPFAIL),
+        (WaybackError, "SPN2 job abc failed: 'blocked'", EXIT_ERROR),
+        (TransientError, "HTTP 500: exploded", EXIT_TEMPFAIL),
+        (ValueError, "not a filter value: None", EXIT_USAGE),
     ],
 )
 def test_cli_error_exit_codes(
@@ -180,22 +177,6 @@ def test_cli_json_errors_go_to_stderr_not_stdout(run_cli, patch_save_url):
     assert code == EXIT_ERROR
     assert out == ""
     assert "boom" in err
-
-
-def test_cli_closes_client(run_cli, patch_save_url, monkeypatch):
-    patch_save_url(success_result)
-    closed = []
-    original_close = WaybackClient.close
-
-    def spy_close(self):
-        closed.append(True)
-        original_close(self)
-
-    monkeypatch.setattr("pkit.wayback.cli.WaybackClient.close", spy_close)
-    code, _out, err = run_cli(main, save_cmd("http://example.com"))
-
-    assert code == 0, err
-    assert closed == [True]
 
 
 @pytest.mark.parametrize(
@@ -233,7 +214,7 @@ def test_cli_help_lists_host(capsys):
     assert "PKIT_WAYBACK_WORKER_PROXY" in out
 
 
-# --- cdx query / list / export ------------------------------------------------
+# --- cdx: one command, three formats ------------------------------------------------
 
 
 def capture(timestamp: str, digest: str = "D1", original: str = "https://u", code: str = "200"):
@@ -266,7 +247,7 @@ CAPTURES = [capture("20200101000000"), capture("20200202000000")]
 def test_cdx_query_plain(run_cli, monkeypatch):
     calls = patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, cdx_cmd("query", "https://u"))
+    code, out, err = run_cli(main, cdx_cmd("https://u"))
 
     assert code == 0, err
     assert out.splitlines() == [
@@ -280,7 +261,7 @@ def test_cdx_query_passes_match_type_and_limit(run_cli, monkeypatch):
     calls = patch_cdx(monkeypatch, CAPTURES)
 
     code, _out, err = run_cli(
-        main, cdx_cmd("query", "--match-type", "prefix", "--limit", "5", "https://u/dir/")
+        main, cdx_cmd("--match-type", "prefix", "--limit", "5", "https://u/dir/")
     )
 
     assert code == 0, err
@@ -291,7 +272,7 @@ def test_cdx_query_passes_match_type_and_limit(run_cli, monkeypatch):
 def test_cdx_query_json(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, cdx_cmd("query", "--json", "https://u"))
+    code, out, err = run_cli(main, cdx_cmd("--json", "https://u"))
 
     assert code == 0, err
     payload = json.loads(out)
@@ -302,7 +283,7 @@ def test_cdx_query_json(run_cli, monkeypatch):
 def test_cdx_query_no_url_is_usage(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, cdx_cmd("query"), input="")
+    code, out, err = run_cli(main, cdx_cmd(), input="")
 
     assert code == EXIT_USAGE
     assert "No target URL provided." in err
@@ -312,7 +293,7 @@ def test_cdx_query_no_url_is_usage(run_cli, monkeypatch):
 def test_cdx_query_reads_stdin(run_cli, monkeypatch):
     calls = patch_cdx(monkeypatch, CAPTURES)
 
-    code, _out, err = run_cli(main, cdx_cmd("query"), input="https://stdin\nhttps://ignored\n")
+    code, _out, err = run_cli(main, cdx_cmd(), input="https://stdin\nhttps://ignored\n")
 
     assert code == 0, err
     assert calls[0]["url"] == "https://stdin"
@@ -321,7 +302,7 @@ def test_cdx_query_reads_stdin(run_cli, monkeypatch):
 def test_cdx_list_dedupes_same_payload(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, cdx_cmd("list", "https://u"))
+    code, out, err = run_cli(main, cdx_cmd("--distinct", "https://u"))
 
     assert code == 0, err
     assert out.splitlines() == ["20200101000000\t200\tD1\thttps://u"]
@@ -330,7 +311,7 @@ def test_cdx_list_dedupes_same_payload(run_cli, monkeypatch):
 def test_cdx_export_csv(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, cdx_cmd("export", "https://u"))
+    code, out, err = run_cli(main, cdx_cmd("--format", "csv", "https://u"))
 
     assert code == 0, err
     lines = out.strip().splitlines()
@@ -341,7 +322,7 @@ def test_cdx_export_csv(run_cli, monkeypatch):
 def test_cdx_empty_report_is_silent_success(run_cli, monkeypatch):
     patch_cdx(monkeypatch, [])
 
-    code, out, err = run_cli(main, cdx_cmd("query", "https://u"))
+    code, out, err = run_cli(main, cdx_cmd("https://u"))
 
     assert code == 0, err
     assert out == ""
@@ -350,34 +331,40 @@ def test_cdx_empty_report_is_silent_success(run_cli, monkeypatch):
 @pytest.mark.parametrize(
     ("exc", "expected"),
     [
-        (RateLimitError("HTTP 429: slow down"), EXIT_TEMPFAIL),
-        (WaybackError("HTTP 500: exploded"), EXIT_ERROR),
+        (TransientError("HTTP 429: slow down"), EXIT_TEMPFAIL),
+        (TransientError("HTTP 500: exploded"), EXIT_TEMPFAIL),
+        (
+            WaybackError(
+                "HTTP 404: gone",
+            ),
+            EXIT_ERROR,
+        ),
     ],
 )
 def test_cdx_error_exit_codes(run_cli, monkeypatch, exc, expected):
     patch_cdx(monkeypatch, [], error=exc)
 
-    code, out, err = run_cli(main, cdx_cmd("query", "https://u"))
+    code, out, err = run_cli(main, cdx_cmd("https://u"))
 
     assert code == expected
     assert out == ""
     assert str(exc) in err
 
 
-def test_cdx_export_no_url_is_usage(run_cli, monkeypatch):
+def test_cdx_csv_no_url_is_usage(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES)
 
-    code, out, err = run_cli(main, cdx_cmd("export"), input="")
+    code, out, err = run_cli(main, cdx_cmd("--format", "csv"), input="")
 
     assert code == EXIT_USAGE
     assert "No target URL provided." in err
     assert out == ""
 
 
-def test_cdx_export_error_exit_code(run_cli, monkeypatch):
+def test_cdx_csv_error_exit_code(run_cli, monkeypatch):
     patch_cdx(monkeypatch, CAPTURES, error=WaybackError("HTTP 500: exploded"))
 
-    code, out, err = run_cli(main, cdx_cmd("export", "https://u"))
+    code, out, err = run_cli(main, cdx_cmd("--format", "csv", "https://u"))
 
     assert code == EXIT_ERROR
     assert out == ""

@@ -116,7 +116,7 @@ def test_archive_lifecycle_as_processes(repo, db_path):
     listed = run_pkit("archive", "find", str(tree), "--json")
     assert listed.returncode == 0, listed.stderr
     (record,) = json.loads(listed.stdout)
-    record_id = record["id"]
+    record_id = f"sha256:{record['sha256']}"  # the manifest entry's key
     assert record_id.startswith("sha256:")
 
     for verified in (

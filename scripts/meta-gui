@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Browse (and fix) the record database in Datasette, writes enabled.
+
+A PATH launcher for the former `pkit meta gui`: it reads db_path and
+plugins_dir from [meta] config (and their $PKIT_META_* overrides), runs
+pkit's migrations first so the GUI always sees the current schema, then
+replaces itself with `datasette serve` (the four -s flags grant the
+unauthenticated local browser row-level write actions on every table, so
+the insert/edit/delete row tools and write SQL queries work; schema
+actions are deliberately NOT granted — the schema belongs to pkit's
+migrations). Datasette is an external command found on PATH, never a
+pkit dependency; it owns the terminal from here.
+
+Usage:
+    meta-gui [DB_PATH] [--host H] [--port P] [--plugins-dir DIR]
+
+Ctrl-C stops it like any foreground server; the exit code is datasette's.
+Run `pkit meta dump` after a fixing session to sync the JSON repo.
+"""
+
+import argparse
+import os
+import shutil
+import sys
+from pathlib import Path
+
+from pkit.meta.config import load as load_meta_config
+from pkit.meta.db import MetaDB
+
+WRITE_ACTIONS = ("insert-row", "update-row", "delete-row", "execute-write-sql")
+_INSTALL_HINT = (
+    "datasette is not installed or not on PATH; install it separately "
+    "(pip install datasette, or pipx install datasette) and try again"
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="meta-gui", description="Serve the record database in Datasette."
+    )
+    parser.add_argument(
+        "db_path",
+        nargs="?",
+        default=None,
+        help="Record database (default: [meta] db_path).",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8001, help="Port (default: 8001).")
+    parser.add_argument(
+        "--plugins-dir",
+        default=None,
+        help="Datasette plugins directory (default: [meta] plugins_dir).",
+    )
+    return parser
+
+
+def main() -> int:
+    args = _build_parser().parse_args()
+    cfg = load_meta_config()
+    target = Path(args.db_path or cfg.db_path).expanduser()
+    configured = args.plugins_dir if args.plugins_dir is not None else cfg.plugins_dir
+    plugins = Path(str(configured)).expanduser() if configured else None
+
+    if shutil.which("datasette") is None:
+        print(f"meta-gui: {_INSTALL_HINT}", file=sys.stderr)
+        return 2
+
+    try:
+        with MetaDB(target):
+            pass  # connecting creates and migrates; the context exit commits it
+    except (OSError, ValueError) as exc:
+        print(f"meta-gui: {exc}", file=sys.stderr)
+        return 2
+
+    argv = ["datasette", "serve", str(target)]
+    for action in WRITE_ACTIONS:
+        argv += ["-s", f"permissions.{action}.unauthenticated", "true"]
+    argv += ["--host", args.host, "--port", str(args.port)]
+    if plugins is not None:
+        argv += ["--plugins-dir", str(plugins)]
+    os.execvp("datasette", argv)
+    return 0  # unreachable when execvp succeeds; datasette is the process now
+
+
+if __name__ == "__main__":
+    sys.exit(main())

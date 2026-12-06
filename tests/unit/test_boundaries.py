@@ -5,11 +5,12 @@ One package, four liftable parts, one direction of dependencies:
     lib       kernel: imports stdlib and pkit.version only
     wayback   standalone SDK: lib (+ pkit.version)
     meta      records data layer: lib (+ pkit.version)
-    archive   CAS + location log: lib, wayback and meta (+ pkit.version)
+    archive   CAS + manifest: lib and wayback (+ pkit.version)
 
-No tool imports a peer except archive, the top composer, reaching down to
-meta (the records database holds the location log) and wayback (captures
-and CDX listings go through its client) — and nothing imports upward.
+archive must NEVER import pkit.meta or sqlite3 — its location log is the
+repo-local .pkit/manifest.json, not the records database. Nothing imports
+upward, no tool imports a peer except archive reaching down to wayback
+captures and CDX listings through its client — and nothing imports upward.
 Keeping imports inside these rules is what makes each part independently
 liftable out of pkit — the README's layering section is this test in prose.
 """
@@ -26,7 +27,7 @@ ALLOWED = {
     "lib": frozenset({"pkit.version"}),
     "meta": frozenset({"pkit.version", "pkit.lib"}),
     "wayback": frozenset({"pkit.version", "pkit.lib"}),
-    "archive": frozenset({"pkit.version", "pkit.lib", "pkit.meta", "pkit.wayback"}),
+    "archive": frozenset({"pkit.version", "pkit.lib", "pkit.wayback"}),
     "": frozenset({"pkit.version"}),  # pkit/ root modules other than the wiring
 }
 # The BusyBox dispatcher and module entry points wire everything together.
@@ -109,3 +110,18 @@ def test_pkit_layering():
 def test_pkit_version_is_a_leaf():
     """pkit.version imports nothing from pkit — the kernel may lean on it."""
     assert _pkit_imports(ast.parse((PKIT / "version.py").read_text(encoding="utf-8")), ()) == set()
+
+
+def test_archive_never_imports_meta_or_sqlite():
+    """The archive tool owns a repo-local JSON manifest, not the records database."""
+    for path in sorted((PKIT / "archive").rglob("*.py")):
+        parsed = ast.parse(path.read_text(encoding="utf-8"))
+        targets: set[str] = set()
+        for node in ast.walk(parsed):
+            if isinstance(node, ast.Import):
+                targets.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                targets.add(node.module)
+        assert not any(t == "sqlite3" or t.startswith("pkit.meta") for t in targets), (
+            f"{path} imports sqlite3 or pkit.meta"
+        )

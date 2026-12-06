@@ -4,11 +4,12 @@ Fakes live here so every test file gets the same vocabulary:
 
   FakeHttpClient  programmed stand-in for pkit.lib.http.HttpClient
   FakeRclone      stand-in for pkit.lib.shell.run when rclone runs
-  FakeBackend     in-memory archive remote (list/copy/verify/fetch)
+  FakeRemote      in-memory archive remote (list/copy/verify/fetch functions)
   http_server     a real local HTTP server (transport tests without mocks)
 
 Only boundaries pkit does not own are faked: the network transport, the
-rclone binary, and remote backends. sqlite and the filesystem stay real.
+rclone binary, and remote operations. sqlite, the CAS and the filesystem
+stay real.
 """
 
 import email.message
@@ -30,7 +31,6 @@ import pytest
 from pkit import archive
 from pkit.archive.cas import Entry, Hashes, hash_file
 from pkit.archive.remote import RemoteFile, Status
-from pkit.lib import Closeable
 from pkit.lib.http import HttpClient, HttpError, Response
 from pkit.wayback.client import WaybackClient
 
@@ -151,17 +151,17 @@ class FakeHttpClient(HttpClient):
         return self._serve(self._take(method, url), url)
 
     def download(
-        self, url: str, dest: str | Path, *, downloader: str | None = None, progress=None
+        self, url: str, dest: str | Path, *, resume: bool = False, progress: bool | None = None
     ) -> Path:
-        self.requests.append({"method": "GET", "url": url})
+        self.requests.append({"method": "GET", "url": url, "resume": resume})
         response = self._serve(self._take("GET", url), url)
         path = Path(dest)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(response.content)
+        if resume and path.exists() and response.content:
+            path.write_bytes(path.read_bytes() + response.content)
+        else:
+            path.write_bytes(response.content)
         return path
-
-    def close(self) -> None:
-        pass
 
 
 class _Server(http.server.ThreadingHTTPServer):
@@ -303,17 +303,16 @@ class FakeRclone:
         out = ""
         if "lsjson" in args:
             out = json.dumps(self.rows)
-        elif "lsf" in args:
-            out = "\n".join(str(row.get("Path") or row.get("Name") or "") for row in self.rows)
         return subprocess.CompletedProcess(list(args), 0, out, "")
 
 
-class FakeBackend(Closeable):
-    """In-memory archive remote with the backend contract.
+class FakeRemote:
+    """In-memory archive remote standing in for pkit.archive.rclone's functions.
 
-    copy() uploads by reading through the CAS symlinks and stores the bytes;
-    fetch() writes them back, so add -> copy -> drop -> get round-trips the
-    real content. Seeded `files` behave like a pre-existing remote listing.
+    copy_to_remote() uploads by reading through the CAS symlinks and stores
+    the bytes; fetch_location() writes them back, so add -> copy -> drop ->
+    get round-trips the real content. Seeded `files` behave like a
+    pre-existing remote listing.
     """
 
     def __init__(self, *, remote: str = "fake:", files: Sequence[RemoteFile] = ()) -> None:
@@ -323,19 +322,20 @@ class FakeBackend(Closeable):
         self.uploads: list[str] = []
         self.verify_calls: list[str] = []
         self.error: Exception | None = None
-        self.progress = None
 
     def location(self, relpath: str) -> str:
         relpath = relpath.lstrip("/")
         sep = "" if self.remote.endswith(":") else "/"
         return f"{self.remote}{sep}{relpath}"
 
-    # Sequence, not list: the method named `list` below shadows the builtin
-    # inside the class body, so `list[...]` would not resolve as a type here.
-    def list(self) -> Sequence[RemoteFile]:
-        return list(self.files)
+    # The four stateless operations the SDK dispatches to. Method names are
+    # bound to the module attributes pkit.archive.rclone exposes.
+    def list_remote(self, prefix: str, *, timeout: float | None = None) -> tuple[RemoteFile, ...]:
+        return tuple(self.files)
 
-    def copy(self, root: Path, entries: Sequence[Entry]) -> Iterator[RemoteFile]:
+    def copy_to_remote(
+        self, prefix: str, root: Path, entries: Sequence[Entry], *, timeout=None
+    ) -> Iterator[RemoteFile]:
         for entry in entries:
             location = self.location(entry.relpath)
             self.uploads.append(entry.relpath)
@@ -344,7 +344,7 @@ class FakeBackend(Closeable):
             self.files.append(item)
             yield item
 
-    def verify(self, location: str, want: Hashes) -> Status:
+    def verify_location(self, location: str, want: Hashes, *, timeout=None) -> Status:
         self.verify_calls.append(location)
         if self.error is not None:
             raise self.error
@@ -355,10 +355,9 @@ class FakeBackend(Closeable):
                 return "ok" if set(item.hashes) & set(want.identifiers) else "mismatch"
         return "missing"
 
-    def fetch(self, location: str, dest: Path, *, progress=None) -> None:
+    def fetch_location(self, location: str, dest: Path, *, timeout=None) -> None:
         if self.error is not None:
             raise self.error
-        self.progress = progress
         dest.write_bytes(self.store[location])
 
 
@@ -368,9 +367,7 @@ def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     A developer's real ~/.config/pkit/config.toml (and stray PKIT_HTTP_* /
     PKIT_WAYBACK_* env values) must never change test behavior: HttpClient
-    and WaybackClient read them on creation now. aria2c is likewise pinned
-    off: a locally installed binary must not flip download tests onto the
-    aria2c path (tests that want it enable it explicitly).
+    and WaybackClient read them on creation now.
 
     COLUMNS is pinned for the same reason: argparse wraps --help text to the
     terminal width (shutil.get_terminal_size()), and in a narrow interactive
@@ -383,16 +380,12 @@ def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("COLUMNS", "80")
     for key in (
         "PKIT_HTTP_WORKER_PROXY",
-        "PKIT_HTTP_DOWNLOADER",
         "PKIT_WAYBACK_HOST",
         "PKIT_WAYBACK_WORKER_PROXY",
         "PKIT_META_WORKER_PROXY",
         "PKIT_META_PLUGINS_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
-    # aria2c pinned off the same way — the module-local which() binding, so
-    # the real shutil.which stays intact for every other user.
-    monkeypatch.setattr("pkit.lib.aria2c.which", lambda name: None)
 
 
 @pytest.fixture
@@ -500,7 +493,6 @@ def client() -> Generator[WaybackClient]:
         http=FakeHttpClient(),
     )
     yield c
-    c.close()
 
 
 @pytest.fixture
@@ -514,6 +506,12 @@ def repo(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
+def manifest_path(repo: Path) -> Path:
+    """The repo-local manifest path for the repo fixture."""
+    return repo / ".pkit" / "manifest.json"
+
+
+@pytest.fixture
 def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A fresh record database, also visible through $PKIT_META_DB_PATH."""
     path = tmp_path / "records.db"
@@ -522,9 +520,9 @@ def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def added(repo: Path, db_path: Path) -> Hashes:
+def added(repo: Path) -> Hashes:
     """The repo tree ingested through the SDK; returns its Hashes."""
-    archive.add(repo / "manga", db_path=db_path)
+    archive.add(repo / "manga")
     return hash_file(repo / "manga" / "v1.cbz")  # the link now points at the object
 
 
@@ -533,7 +531,7 @@ def rclone(monkeypatch: pytest.MonkeyPatch) -> FakeRclone:
     """Answer every rclone invocation from a FakeRclone.
 
     The seam is pkit.lib.rclone's shell.run: everything rclone — lib wrapper
-    and archive adapter alike — crosses it.
+    and archive operations alike — crosses it.
     """
     fake = FakeRclone()
     monkeypatch.setattr("pkit.lib.rclone.shell.run", fake)
@@ -541,15 +539,16 @@ def rclone(monkeypatch: pytest.MonkeyPatch) -> FakeRclone:
 
 
 @pytest.fixture
-def install_backend(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeBackend]:
-    """Give pkit.archive one in-memory remote for every location.
+def install_remote(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeRemote]:
+    """Give pkit.archive one in-memory remote for every rclone location.
 
-    Usage: backend = install_backend(remote="ia:x", files=[RemoteFile(...)])
+    Usage: remote = install_remote(remote="ia:x", files=[RemoteFile(...)])
     """
 
-    def _install(**kwargs: Any) -> FakeBackend:
-        backend = FakeBackend(**kwargs)
-        monkeypatch.setattr("pkit.archive._backend", lambda remote: backend)
-        return backend
+    def _install(**kwargs: Any) -> FakeRemote:
+        fake = FakeRemote(**kwargs)
+        for name in ("list_remote", "copy_to_remote", "verify_location", "fetch_location"):
+            monkeypatch.setattr(f"pkit.archive.rclone.{name}", getattr(fake, name))
+        return fake
 
     return _install

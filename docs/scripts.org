@@ -10,6 +10,23 @@ just pkit. One install (~make base~) puts it on ~PATH~ everywhere.
 | Script          | Purpose                                                          |
 |-----------------+------------------------------------------------------------------|
 | ~archive-pack~  | Normalize a file or folder into artifact(s): zip, age, chunks    |
+| ~meta-gui~      | Browse and fix the record database in Datasette (writes on)      |
+
+** meta-gui
+
+#+begin_src sh
+scripts/meta-gui [DB_PATH] [--host H] [--port P] [--plugins-dir D]
+#+end_src
+
+A PATH launcher for the record database: reads ~[meta] db_path~ (and
+~[meta] plugins_dir~ / ~$PKIT_META_PLUGINS_DIR~), runs pkit's migrations
+first so the GUI always sees the current schema, then replaces itself
+with ~datasette serve~ — the four ~-s~ permission flags grant the
+unauthenticated local browser the row-level write actions on every table,
+while schema actions stay with pkit's migrations. Ctrl-C stops it;
+datasette's exit code becomes the script's. A missing ~datasette~ (install
+it separately: ~pipx install datasette~) is a clear error. Run ~pkit meta
+dump~ after a fixing session to sync the JSON repo.
 
 ** archive-pack
 
@@ -60,6 +77,7 @@ system README.
 | ~zip~, ~unzip~  | ~archive-pack~              | always / when verifying |
 | ~age~           | ~archive-pack~              | only with ~-r~ / ~-p~   |
 | ~split~, ~stat~ | ~archive-pack~              | only with a chunk size  |
+| ~datasette~     | ~meta-gui~                  | when browsing           |
 | ~pkit~          | the archive sweeps          | on ~PATH~ (~make install~) |
 
 GNU ~coreutils~ is assumed (Termux and Linux ship it; on macOS install

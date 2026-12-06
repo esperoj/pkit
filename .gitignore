@@ -119,3 +119,6 @@ tramp
 # Org-mode
 .org-id-locations
 *_archive
+
+# pkit local state (manifest of this repo, test residue)
+.pkit/

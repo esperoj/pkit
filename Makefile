@@ -17,16 +17,14 @@ venv: ## Create a local virtual environment.
 	@test -d $(VENV) || $(PYTHON) -m venv $(VENV)
 
 .PHONY: lock
-lock: venv ## Re-resolve dependencies; rewrite requirements*.txt (keeps current versions).
+lock: venv ## Re-resolve dev dependencies; rewrite requirements-dev.txt (keeps current versions).
 	$(PIP) install -q pip-tools
-	$(COMPILE) -o requirements.txt pyproject.toml
-	$(COMPILE) --extra dev -c requirements.txt -o requirements-dev.txt pyproject.toml
+	$(COMPILE) --extra dev -o requirements-dev.txt pyproject.toml
 
 .PHONY: upgrade
-upgrade: venv ## Re-resolve all dependencies to their latest versions.
+upgrade: venv ## Re-resolve dev dependencies to their latest versions.
 	$(PIP) install -q pip-tools
-	$(COMPILE) --upgrade -o requirements.txt pyproject.toml
-	$(COMPILE) --upgrade --extra dev -c requirements.txt -o requirements-dev.txt pyproject.toml
+	$(COMPILE) --upgrade --extra dev -o requirements-dev.txt pyproject.toml
 
 .PHONY: dev
 dev: venv ## Install locked dev dependencies and pkit (editable) into the venv.
@@ -35,9 +33,8 @@ dev: venv ## Install locked dev dependencies and pkit (editable) into the venv.
 	$(PIP) install --no-deps -e .
 
 .PHONY: install
-install: ## Install pkit globally with pipx using locked runtime deps.
-	@test -f requirements.txt || $(MAKE) lock
-	$(PIPX) install --force --pip-args='--constraint requirements.txt' .
+install: ## Install pkit globally with pipx (pkit itself has no runtime deps).
+	$(PIPX) install --force .
 
 .PHONY: uninstall
 uninstall: ## Remove the global pkit installation managed by pipx.

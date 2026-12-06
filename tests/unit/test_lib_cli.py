@@ -1,26 +1,25 @@
-"""lib.cli: exit codes, stdin line, emit, progress, and the one main-loop."""
+"""lib.cli: exit codes, stdin line, emit, and the one main-loop."""
 
 import argparse
-import io
 import json
-import sys
 from dataclasses import dataclass
 
 import pytest
 
-from pkit.lib import Progress
 from pkit.lib.cli import (
     EXIT_ERROR,
     EXIT_OK,
+    EXIT_TEMPFAIL,
     EXIT_USAGE,
     emit,
-    end_progress,
+    exit_code_for,
     fail,
-    format_progress,
-    progress_reporter,
     read_stdin_line,
     run_tool,
 )
+from pkit.lib.errors import PkitError, TransientError
+from pkit.lib.http import HttpError
+from pkit.lib.shell import CommandNotFound, ShellError
 
 
 @dataclass
@@ -35,6 +34,31 @@ def _parser_with_command(handler) -> argparse.ArgumentParser:
     cmd = sub.add_parser("cmd")
     cmd.set_defaults(func=handler)
     return parser
+
+
+# --- exit_code_for: the shared mapping every tool CLI answers with -------------
+
+
+@pytest.mark.parametrize(
+    ("exc", "code"),
+    [
+        (ValueError("bad input"), EXIT_USAGE),
+        (OSError("no such file"), EXIT_USAGE),
+        (CommandNotFound("rclone is missing"), EXIT_USAGE),
+        (TransientError("hiccup"), EXIT_TEMPFAIL),
+        (HttpError("no response"), EXIT_TEMPFAIL),
+        (HttpError("HTTP 429: slow down", status_code=429), EXIT_TEMPFAIL),
+        (HttpError("HTTP 503: down", status_code=503), EXIT_TEMPFAIL),
+        (HttpError("HTTP 401: denied", status_code=401), EXIT_USAGE),
+        (HttpError("HTTP 403: forbidden", status_code=403), EXIT_USAGE),
+        (HttpError("HTTP 404: gone", status_code=404), EXIT_ERROR),
+        (ShellError("exited 3"), EXIT_ERROR),
+        (PkitError("permanent"), EXIT_ERROR),
+        (RuntimeError("boom"), EXIT_ERROR),
+    ],
+)
+def test_exit_code_for(exc: Exception, code: int) -> None:
+    assert exit_code_for(exc) == code
 
 
 def test_read_stdin_line_tty(fake_stdin):
@@ -132,7 +156,7 @@ def test_run_tool_maps_unexpected_errors_to_one(capsys):
 
 def test_run_tool_uses_sys_argv_by_default(capsys, monkeypatch):
     parser = _parser_with_command(lambda args: EXIT_OK)
-    monkeypatch.setattr(sys, "argv", ["pkit-tool", "cmd"])
+    monkeypatch.setattr("sys.argv", ["pkit-tool", "cmd"])
 
     assert run_tool(parser) == EXIT_OK
 
@@ -144,64 +168,3 @@ def test_run_tool_usage_error_exits_two():
         run_tool(parser, ["nope"])
 
     assert exc.value.code == EXIT_USAGE
-
-
-# --- progress formatting (shared by every download-facing CLI) ---------------
-
-
-def test_format_progress_compact_line():
-    assert format_progress(Progress(12 * 1024**2, 20 * 1024**2, 2.5 * 1024**2, 3)) == (
-        "12MiB/20MiB 60% 2.5MiB/s ETA:3s"
-    )
-
-
-def test_format_progress_unknown_total_and_rate():
-    assert format_progress(Progress(512)) == "512B/? ? 0B/s"
-
-
-def test_format_progress_minute_eta():
-    assert format_progress(Progress(1 * 1024**2, 2 * 1024**2, 1 * 1024**2, 80)).endswith(
-        "ETA:1m20s"
-    )
-
-
-def test_format_progress_hour_eta():
-    assert format_progress(Progress(1, 2, 1, 7441)).endswith("ETA:2h4m1s")
-
-
-def test_progress_reporter_off_when_quiet(monkeypatch):
-    tty = io.StringIO()
-    tty.isatty = lambda: True  # type: ignore[method-assign]
-    monkeypatch.setattr(sys, "stderr", tty)
-
-    assert progress_reporter(quiet=True) is None
-
-
-def test_progress_reporter_off_when_stderr_is_not_a_tty(monkeypatch):
-    pipe = io.StringIO()
-    monkeypatch.setattr(sys, "stderr", pipe)
-
-    assert progress_reporter(quiet=False) is None
-
-
-def test_progress_reporter_writes_stderr_lines(monkeypatch):
-    tty = io.StringIO()
-    tty.isatty = lambda: True  # type: ignore[method-assign]
-    monkeypatch.setattr(sys, "stderr", tty)
-
-    reporter = progress_reporter(quiet=False)
-    assert reporter is not None
-    reporter(Progress(512, 1024, 256, 2))
-    end_progress(reporter)
-
-    text = tty.getvalue()
-    assert text.startswith("512B/1KiB 50% 256B/s ETA:2s\r")
-    assert text.endswith("\n")
-
-
-def test_end_progress_without_reporter_is_a_no_op():
-    end_progress(None)
-
-
-def test_format_progress_terabyte_scale():
-    assert format_progress(Progress(2 * 1024**4)).startswith("2TiB")

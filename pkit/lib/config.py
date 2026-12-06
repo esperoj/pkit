@@ -6,7 +6,15 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-__all__ = ["DEFAULT_CONFIG_PATH", "as_bool", "as_path", "load", "pick", "resolve"]
+__all__ = [
+    "DEFAULT_CONFIG_PATH",
+    "as_bool",
+    "as_path",
+    "load",
+    "pick",
+    "resolve",
+    "resolve_worker_proxy",
+]
 
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "pkit" / "config.toml"
 
@@ -74,3 +82,19 @@ def as_path(value: Any) -> Path:
 
 def as_bool(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def resolve_worker_proxy(explicit: str | None, tool_value: str | None, global_value: str) -> str:
+    """Resolve one worker proxy: explicit wins, tool config overrides, global inherits.
+
+    The one rule every caller (http, wayback, meta) shares: an explicit
+    argument always wins ("" opts out for that caller); a non-empty tool
+    section value overrides the global; None/empty inherits the global
+    [http] worker proxy. Values are the full prefix up to and including
+    the query assignment ("https://worker.example/?url=").
+    """
+    if explicit is not None:
+        return explicit
+    if tool_value:
+        return str(tool_value)
+    return global_value

@@ -5,7 +5,7 @@ query the CDX index of what the archive holds.
 
 #+begin_src sh
 pkit wayback save https://example.com
-pkit wayback cdx query https://example.com
+pkit wayback cdx https://example.com
 #+end_src
 
 * Usage
@@ -13,9 +13,7 @@ pkit wayback cdx query https://example.com
 #+begin_src text
 pkit wayback [--key K] [--secret S] [--worker-proxy W] [--host H] [--lock-file F] [--timeout T]
     save [URL] [options]
-    cdx query [URL] [--match-type M] [--limit N] [--json]
-    cdx list  [URL] [--json]
-    cdx export [URL] [--match-type M] [--limit N]    # CSV
+    cdx [URL] [--match-type M] [--limit N] [--distinct] [--format tsv|csv|json]
 #+end_src
 
 Tool options come before the command; command options after it.
@@ -42,22 +40,21 @@ Save options (each has a ~--no-~ counterpart):
 
 * cdx — read the index
 
-~cdx~ wraps the CDX search API; no auth needed. Every subcommand takes the
-URL as its argument, or the first non-empty stdin line (omitted or ~-~).
+~cdx~ wraps the CDX search API; no auth needed. It takes the URL as its
+argument, or the first non-empty stdin line (omitted or ~-~). One command,
+one selector vocabulary:
 
-| Command             | Output                                                          |
-|---------------------+------------------------------------------------------------------|
-| ~cdx query URL~     | every capture, one ~timestamp<TAB>status<TAB>digest<TAB>URL~ line |
-| ~cdx list URL~      | one line per *distinct payload* (oldest capture per URL + digest) |
-| ~cdx export URL~    | every capture as CSV (the CDX fields verbatim)                   |
-
-Options: ~--match-type exact|prefix|host|domain~ (query, export), ~--limit N~
-(query, export), ~--json~ (query, list — the CdxCapture rows as JSON).
+| ~--format tsv~ (default) | every capture, one ~timestamp<TAB>status<TAB>digest<TAB>URL~ line |
+| ~--format csv~           | every capture as CSV (the CDX fields verbatim)                   |
+| ~--format json~ / ~--json~ | the CdxCapture rows as a JSON array                           |
+| ~--distinct~             | one line per *distinct payload* (oldest capture per URL + digest) — composes with any ~--format~ |
+| ~--match-type exact|prefix|host|domain~ | default ~exact~; ~prefix~ lists a URL namespace |
+| ~--limit N~              | stop after N captures |
 
 #+begin_src sh
-pkit wayback cdx query --match-type prefix https://example.com/dir/
-echo https://example.com | pkit wayback cdx list --json
-pkit wayback cdx export https://example.com > captures.csv
+pkit wayback cdx --match-type prefix https://example.com/dir/
+echo https://example.com | pkit wayback cdx --distinct
+pkit wayback cdx --format csv https://example.com > captures.csv
 #+end_src
 
 A URL with no captures prints nothing and exits 0 — no data is data.
@@ -81,7 +78,8 @@ Plain mode prints the archive URL to stdout. ~--json~ prints:
 #+end_src
 
 Errors go to stderr; exit codes follow the shared contract (2 for usage or
-auth problems, 75 when rate-limited or timed out, 1 otherwise).
+auth problems, 75 when rate-limited, timed out, ~5xx~ or a dropped
+connection — retry later —, 1 otherwise).
 
 * Mirror host and proxies
 
@@ -116,13 +114,12 @@ become GET, 307/308 keep method and body, and ~Authorization~ is dropped
 when a redirect leaves the current host (a proxied hop is carried onto the
 proxy's own host, so it stays trusted).
 
-Every other ~HttpClient~ user (~WaybackBackend.fetch~ downloads, Wikidata
+Every other ~HttpClient~ user (~fetch_wayback~ downloads, Wikidata
 imports) shares only the global transport:
 
 #+begin_src toml
 [http]
 worker_proxy = "https://sjc-proxy.esperoj.workers.dev/?url="  # PKIT_HTTP_WORKER_PROXY
-downloader = "auto"                                           # PKIT_HTTP_DOWNLOADER
 
 [wayback]
 host = "archive.esperoj.eu.org"              # PKIT_WAYBACK_HOST (opt-in mirror)

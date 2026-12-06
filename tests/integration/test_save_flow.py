@@ -131,7 +131,7 @@ def test_cli_server_error(run_cli, http_server, disable_sleep):
         ["--worker-proxy", f"{http_server.url}/?url=", *save_cmd("http://example.com")],
     )
 
-    assert code == EXIT_ERROR
+    assert code == EXIT_TEMPFAIL
     assert "HTTP 500: upstream exploded" in err
     assert out == ""
 
@@ -174,7 +174,7 @@ def test_cli_json_error_stdout_empty(run_cli, http_server, disable_sleep):
         ["--worker-proxy", f"{http_server.url}/?url=", *save_cmd("--json", "http://example.com")],
     )
 
-    assert code == EXIT_ERROR
+    assert code == EXIT_TEMPFAIL
     assert out == ""
     assert "HTTP 500: upstream exploded" in err
 
@@ -182,13 +182,13 @@ def test_cli_json_error_stdout_empty(run_cli, http_server, disable_sleep):
 def test_sdk_save_success(http_server, disable_sleep):
     route_success(http_server)
 
-    with WaybackClient(
+    client = WaybackClient(
         api_key="k",
         api_secret="s",
         lock_file="",
         worker_proxy=f"{http_server.url}/?url=",
-    ) as client:
-        result = client.save_url("http://example.com")
+    )
+    result = client.save_url("http://example.com")
 
     assert result.job_id == "job1"
     assert result.archive_url == f"{BASE_URL}/web/123id_/http://example.com"
@@ -218,9 +218,9 @@ def test_sdk_defaults_to_canonical_host(patch_transport, disable_sleep):
             )
         raise AssertionError(f"unexpected request: {method} {url}")
 
-    with WaybackClient(api_key="k", api_secret="s", lock_file="") as client:
-        patch_transport(client._http, handler)
-        result = client.save_url("http://example.com")
+    client = WaybackClient(api_key="k", api_secret="s", lock_file="")
+    patch_transport(client._http, handler)
+    result = client.save_url("http://example.com")
 
     # The _t cache-buster query is the only varying part; drop it.
     assert [url.partition("?")[0] for url in seen] == [
@@ -238,8 +238,8 @@ def test_sdk_host_override_rewrites_requests(patch_transport, disable_sleep):
         seen.append(url)
         return _json_response({"available": 1})
 
-    with WaybackClient(api_key="k", api_secret="s", lock_file="", host="my.mirror") as client:
-        patch_transport(client._http, handler)
-        client._wait_for_availability()
+    client = WaybackClient(api_key="k", api_secret="s", lock_file="", host="my.mirror")
+    patch_transport(client._http, handler)
+    client._wait_for_availability()
 
     assert [url.partition("?")[0] for url in seen] == ["https://my.mirror/save/status/user"]

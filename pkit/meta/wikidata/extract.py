@@ -1,17 +1,19 @@
 """Pure Wikidata decoding: claims, datavalues, times, and label lookups.
 
 Everything here turns one fetched Wikidata entity into plain field values
-(strings, string lists, extra dicts). Language policy — tag matching,
-fallback order, titles and i18n — lives in language.py.
+(strings, string lists, extra dicts). The tag/text primitives at the
+bottom (normalize_lang, matches_lang, pick_text, text_map, ...) are the
+shared leaf vocabulary: language.py imports them from here at module
+top-level, so the dependency runs one way only. Language policy — tag
+matching, fallback order, titles and i18n — lives in language.py.
 """
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from pkit.meta.wikidata.language import matches_lang, normalize_lang, pick_text
-
 __all__ = [
+    "PRIMARY_LANGS",
     "EntityView",
     "claim",
     "claims",
@@ -22,20 +24,12 @@ __all__ = [
     "has_class",
     "item_ids",
     "kind_of",
+    "matches_lang",
     "monolingual_map",
+    "normalize_lang",
+    "pick_text",
     "text_map",
 ]
-
-
-def text_map(mapping: Any) -> dict[str, str]:
-    """Normalize a Wikidata labels/descriptions map to code -> text."""
-    if not isinstance(mapping, dict):
-        return {}
-    out: dict[str, str] = {}
-    for code, entry in mapping.items():
-        if isinstance(code, str) and isinstance(entry, dict) and entry.get("value"):
-            out[code.lower()] = str(entry["value"])
-    return out
 
 
 @dataclass(frozen=True)
@@ -266,7 +260,7 @@ def has_claim(*props: str) -> Callable[[EntityView], bool]:
 def kind_of(
     mapping: Mapping[str, str],
     *,
-    props: Sequence[str] = ("P31",),
+    props: tuple[str, ...] = ("P31",),
     default: str = "",
 ) -> Callable[[EntityView], str]:
     """Map the first matching QID across properties to a coarse kind label."""
@@ -279,3 +273,113 @@ def kind_of(
         return default
 
     return _extract
+
+
+# --- tag/text primitives: the shared leaf vocabulary (language.py imports these) ---
+
+PRIMARY_LANGS = ("en", "vi", "zh")
+_LANG_TAGS: dict[str, tuple[str, ...]] = {
+    "zh": (
+        "zh-hans",
+        "zh-cn",
+        "zh",
+        "zh-sg",
+        "zh-hant",
+        "zh-tw",
+        "zh-hk",
+        "zh-mo",
+        "zh-classical",
+        "lzh",
+        "yue",
+        "zh-yue",
+    ),
+    "en": ("en", "en-gb", "en-us"),
+    "vi": ("vi",),
+}
+_ZH_ALIASES = frozenset({*_LANG_TAGS["zh"], "cmn", "wuu"})
+
+
+def normalize_lang(code: str) -> str:
+    tag = code.strip().lower().replace("_", "-")
+    if not tag:
+        return ""
+    if tag in _ZH_ALIASES or tag.startswith("zh-"):
+        return "zh"
+    if tag == "en" or tag.startswith("en-"):
+        return "en"
+    if tag == "vi" or tag.startswith("vi-"):
+        return "vi"
+    return tag
+
+
+def matches_lang(raw_code: str, wanted: str) -> bool:
+    """True when a wire language tag belongs to the wanted display language."""
+    code = raw_code.strip().lower().replace("_", "-")
+    if not code:
+        return False
+    if wanted in _LANG_TAGS:
+        return code in _LANG_TAGS[wanted] or code.startswith(f"{wanted}-")
+    target = wanted.lower()
+    return code == target or code.startswith(f"{target}-")
+
+
+def _tags_for(lang: str, available) -> list[str]:
+    if lang in _LANG_TAGS:
+        return list(_LANG_TAGS[lang])
+    tags = [lang]
+    base, sep, _ = lang.partition("-")
+    if sep and base:
+        tags.append(base)
+    prefix = f"{base or lang}-"
+    tags.extend(sorted(key for key in available if key.startswith(prefix) and key not in tags))
+    return tags
+
+
+def _exact_from_layers(layers, lang: str) -> str:
+    available = {key for layer in layers for key in layer}
+    for tag in _tags_for(lang, available):
+        for layer in layers:
+            value = layer.get(tag)
+            if value:
+                return value
+    return ""
+
+
+def pick_text(
+    layers,
+    *,
+    lang: str,
+    fallback: bool = True,
+    orig_lang: str = "",
+) -> str:
+    """Pick text from ordered label/text layers for lang.
+
+    Without fallback only lang and its regional tags match. With fallback
+    the order is lang, en, vi, zh, orig_lang, then any available value.
+    """
+    if not fallback:
+        return _exact_from_layers(layers, lang)
+    order: list[str] = []
+    for cand in (lang, *PRIMARY_LANGS, orig_lang):
+        if cand and cand not in order:
+            order.append(cand)
+    for cand in order:
+        hit = _exact_from_layers(layers, cand)
+        if hit:
+            return hit
+    for layer in layers:
+        for value in layer.values():
+            if value:
+                return value
+    return ""
+
+
+def text_map(mapping: Any) -> dict[str, str]:
+    """Normalize a Wikidata labels/descriptions map to code -> text."""
+    if not isinstance(mapping, dict):
+        return {}
+    out: dict[str, str] = {}
+    for code, entry in mapping.items():
+        if isinstance(code, str) and isinstance(entry, dict) and entry.get("value"):
+            out[code.lower()] = str(entry["value"])
+    return out

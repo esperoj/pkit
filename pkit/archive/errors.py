@@ -1,19 +1,15 @@
 """Archive SDK exceptions.
 
-TransientError is separate because verify must never treat a network hiccup
-as proof that a remote copy is gone.
+Permanent operational failures raise ArchiveError (a PkitError — exit 1).
+Input problems raise stdlib ValueError (exit 2) and temporary failures
+raise pkit.lib.TransientError (exit 75): the shared error model covers
+everything else, so there is no local taxonomy beyond this one class.
 """
 
-__all__ = ["ArchiveError", "InputError", "TransientError"]
+from pkit.lib.errors import PkitError
+
+__all__ = ["ArchiveError"]
 
 
-class ArchiveError(Exception):
-    """Base archive error."""
-
-
-class InputError(ArchiveError):
-    """Invalid input or missing local prerequisite; the caller can fix it."""
-
-
-class TransientError(ArchiveError):
-    """Temporary failure; retrying later is safe."""
+class ArchiveError(PkitError):
+    """A permanent archive failure (refusals, non-transient remote errors)."""

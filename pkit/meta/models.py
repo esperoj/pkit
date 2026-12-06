@@ -1,12 +1,23 @@
+"""Record models: five ordinary frozen dataclasses, one shared shape.
+
+Each model declares every field explicitly (id, slug, identifiers, extra
+plus its own) with a Literal `type` default naming its JSON shape. The
+column layout is computed from the fields by the helpers below — list and
+dict defaults are JSON columns, link keys go to their own tables, the
+rest are scalars — so there is no registration, no base class, and no
+metaprogramming to reread.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
-from typing import Any, ClassVar, Literal, dataclass_transform
+from typing import Any, ClassVar, Literal
 from uuid import uuid4
 
 __all__ = [
-    "RECORD_TYPES",
-    "File",
+    "MODELS",
+    "TYPE_BY_NAME",
+    "UNIQUE_FIELDS",
     "Link",
     "Person",
     "Record",
@@ -14,10 +25,11 @@ __all__ = [
     "Sound",
     "Text",
     "Video",
+    "array_fields",
+    "json_fields",
     "new_id",
-    "record_model",
+    "scalar_fields",
     "stored_models",
-    "type_name",
 ]
 
 
@@ -36,84 +48,20 @@ class Link:
     child_table: str
 
 
-RECORD_TYPES: dict[str, type[Record]] = {}
+@dataclass(frozen=True, kw_only=True)
+class Text:
+    """One written work: book, novel, article, ... (kind picks)."""
 
-
-def type_name(cls: type[Record]) -> str:
-    """The type name of a record class ("file"), or "" when unregistered.
-
-    The name is the default of `type: Literal["..."] = "..."`. Reading the
-    field default is required because slots=True turns `cls.type` into a slot
-    descriptor, not the value.
-    """
-    default = cls.__dataclass_fields__["type"].default
-    return default if isinstance(default, str) else ""
-
-
-def stored_models() -> tuple[type[Record], ...]:
-    """The one discovery point: registered classes that own a SQL table.
-
-    Order = definition order. Link tables are not listed: they are derived
-    data, rebuilt by db.put from the parent rows' link keys.
-    """
-    return tuple(cls for cls in RECORD_TYPES.values() if cls.table)
-
-
-@dataclass_transform(kw_only_default=True, frozen_default=True, field_specifiers=(field,))
-def record_model(cls):
-    """Freeze the class, derive its column layout, register its type.
-
-    list/dict defaults -> JSON text columns, link keys -> own table, rest -> scalar.
-    array_fields splits the JSON columns into lists (queryable through
-    json_each) and dicts (extra, not queryable). unique names the scalar or
-    array fields that identify a record for deduplication (slug,
-    identifiers, hashes); a link field is a relationship, not identity, so
-    it fails at class definition time like any other non-column name. The
-    type name is resolved by type_name(); see its docstring for why the
-    field default is read instead of cls.type.
-    """
-    cls = dataclass(cls, frozen=True, slots=True, kw_only=True)
-    skip = {"id", "type", "slug"} | {link.key for link in cls.links}
-    fs = [f for f in fields(cls) if f.name not in skip]
-    cls.json_fields = tuple(f.name for f in fs if f.default_factory in (list, dict))
-    cls.array_fields = tuple(f.name for f in fs if f.default_factory is list)
-    cls.scalar_fields = tuple(f.name for f in fs if f.name not in cls.json_fields)
-    queryable = {"id", "slug", *cls.scalar_fields, *cls.array_fields}
-    for name in cls.unique:
-        if name not in queryable:
-            raise ValueError(f"unique field {name!r} on {cls.__name__} is not queryable")
-    name = type_name(cls)
-    if name:
-        RECORD_TYPES[name] = cls
-    return cls
-
-
-@record_model
-class Record:
-    """One metadata item."""
-
-    table: ClassVar[str] = ""
-    links: ClassVar[tuple[Link, ...]] = ()
-    scalar_fields: ClassVar[tuple[str, ...]] = ()
-    json_fields: ClassVar[tuple[str, ...]] = ()
-    array_fields: ClassVar[tuple[str, ...]] = ()
-    unique: ClassVar[tuple[str, ...]] = ("id", "slug", "identifiers")
-
-    id: str = field(default_factory=new_id)
-    type: str = ""
-    slug: str = ""
-    identifiers: list[str] = field(default_factory=list)
-    extra: dict[str, Any] = field(default_factory=dict)
-
-
-@record_model
-class Text(Record):
-    type: Literal["text"] = "text"
     table: ClassVar[str] = "texts"
     links: ClassVar[tuple[Link, ...]] = (
         Link("author_ids", "text_authors", "text_id", "person_id", "persons"),
     )
 
+    id: str = field(default_factory=new_id)
+    type: Literal["text"] = "text"
+    slug: str = ""
+    identifiers: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
     title: str = ""
     kind: str = ""
     publication_date: str = ""
@@ -125,8 +73,8 @@ class Text(Record):
     genres: list[str] = field(default_factory=list)
 
 
-@record_model
-class Video(Record):
+@dataclass(frozen=True, kw_only=True)
+class Video:
     """A moving-picture work: movie, series, episode, anime, ... (kind picks).
 
     duration is seconds. directors and publishers are plain strings, like
@@ -134,9 +82,14 @@ class Video(Record):
     taxonomy, not relationships worth their own link table.
     """
 
-    type: Literal["video"] = "video"
     table: ClassVar[str] = "videos"
+    links: ClassVar[tuple[Link, ...]] = ()
 
+    id: str = field(default_factory=new_id)
+    type: Literal["video"] = "video"
+    slug: str = ""
+    identifiers: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
     title: str = ""
     kind: str = ""
     publication_date: str = ""
@@ -149,17 +102,22 @@ class Video(Record):
     genres: list[str] = field(default_factory=list)
 
 
-@record_model
-class Sound(Record):
+@dataclass(frozen=True, kw_only=True)
+class Sound:
     """An audio work: song, album, single, podcast, ... (kind picks).
 
     duration is seconds. performers covers artists, narrators, and hosts;
     publishers covers record labels.
     """
 
-    type: Literal["sound"] = "sound"
     table: ClassVar[str] = "sounds"
+    links: ClassVar[tuple[Link, ...]] = ()
 
+    id: str = field(default_factory=new_id)
+    type: Literal["sound"] = "sound"
+    slug: str = ""
+    identifiers: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
     title: str = ""
     kind: str = ""
     publication_date: str = ""
@@ -172,11 +130,16 @@ class Sound(Record):
     genres: list[str] = field(default_factory=list)
 
 
-@record_model
-class Person(Record):
-    type: Literal["person"] = "person"
+@dataclass(frozen=True, kw_only=True)
+class Person:
     table: ClassVar[str] = "persons"
+    links: ClassVar[tuple[Link, ...]] = ()
 
+    id: str = field(default_factory=new_id)
+    type: Literal["person"] = "person"
+    slug: str = ""
+    identifiers: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
     name: str = ""
     gender: str = ""
     birth_date: str = ""
@@ -185,11 +148,16 @@ class Person(Record):
     occupations: list[str] = field(default_factory=list)
 
 
-@record_model
-class Software(Record):
-    type: Literal["software"] = "software"
+@dataclass(frozen=True, kw_only=True)
+class Software:
     table: ClassVar[str] = "software"
+    links: ClassVar[tuple[Link, ...]] = ()
 
+    id: str = field(default_factory=new_id)
+    type: Literal["software"] = "software"
+    slug: str = ""
+    identifiers: list[str] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)
     title: str = ""
     kind: str = ""
     publication_date: str = ""
@@ -203,28 +171,41 @@ class Software(Record):
     licenses: list[str] = field(default_factory=list)
 
 
-@record_model
-class File(Record):
-    """One content-addressed file.
+MODELS: tuple[type[Record], ...] = (Text, Video, Sound, Person, Software)
+type Record = Text | Video | Sound | Person | Software
+TYPE_BY_NAME: dict[str, type[Record]] = {cls.type: cls for cls in MODELS}
+# The fields whose values identify a record for deduplication: shared by
+# every model now that the file table is gone (id still checked per-table
+# across tables by validate).
+UNIQUE_FIELDS = ("id", "slug", "identifiers")
 
-    id is "sha256:<hex>" so re-adding the same bytes is the same row across
-    machines. sha256, sha1 and md5 live in dedicated indexed columns on
-    files; identifiers carries external IDs only. id defaults to "" so a
-    probe instance (File(sha1=...)) never mints a random UUID — put()
-    still enforces the id shape through the table's CHECK. name is the tree
-    name add first saw the content under — the CAS strips names, the record
-    remembers one (first add wins, so records stay stable). locations are
-    remote copies only — local presence lives in the filesystem.
+
+def stored_models() -> tuple[type[Record], ...]:
+    """The record classes that own a SQL table, in MODELS order.
+
+    Link tables are not listed: they are derived data, rebuilt by db.put
+    from the parent rows' link keys.
     """
+    return MODELS
 
-    type: Literal["file"] = "file"
-    table: ClassVar[str] = "files"
-    unique: ClassVar[tuple[str, ...]] = ("id", "slug", "sha256")
 
-    id: str = ""
-    name: str = ""
-    size: int = 0
-    sha256: str = ""
-    sha1: str = ""
-    md5: str = ""
-    locations: list[str] = field(default_factory=list)
+def scalar_fields(cls: type[Record]) -> tuple[str, ...]:
+    """Scalar column names: everything but id/slug/type, JSON and link fields."""
+    skip = {"id", "slug", "type"} | {link.key for link in cls.links}
+    return tuple(
+        f.name for f in fields(cls) if f.name not in skip and f.default_factory not in (list, dict)
+    )
+
+
+def json_fields(cls: type[Record]) -> tuple[str, ...]:
+    """JSON column names: list and dict defaults that are not link keys."""
+    skip = {"id", "slug"} | {link.key for link in cls.links}
+    return tuple(
+        f.name for f in fields(cls) if f.name not in skip and f.default_factory in (list, dict)
+    )
+
+
+def array_fields(cls: type[Record]) -> tuple[str, ...]:
+    """JSON list columns, queryable through json_each (identifiers, genres...)."""
+    skip = {"id", "slug"} | {link.key for link in cls.links}
+    return tuple(f.name for f in fields(cls) if f.name not in skip and f.default_factory is list)

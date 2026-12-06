@@ -16,7 +16,6 @@ from pkit.archive.cas import (
     set_readonly,
     walk_files,
 )
-from pkit.archive.errors import InputError
 from pkit.archive.remote import merge_locations, selects, split_wayback, wayback_location
 
 PAYLOAD = b"pandora"
@@ -92,7 +91,7 @@ def test_make_link_rejects_regular_file(tmp_path):
     plain = tmp_path / "plain"
     plain.write_bytes(b"x")
 
-    with pytest.raises(InputError, match="not a symlink"):
+    with pytest.raises(ValueError, match="not a symlink"):
         make_link(plain, obj)
 
 
@@ -212,7 +211,7 @@ def test_walk_files_single_file_or_link_root(tmp_path):
 
 
 def test_walk_files_rejects_missing_root(tmp_path):
-    with pytest.raises(InputError, match="not a file or directory"):
+    with pytest.raises(ValueError, match="not a file or directory"):
         list(walk_files(tmp_path / "gone"))
 
 
@@ -232,14 +231,14 @@ def test_find_cas_explicit_override_wins(tmp_path):
 
 
 def test_find_cas_requires_git(tmp_path):
-    with pytest.raises(InputError, match="pass cas_dir explicitly"):
+    with pytest.raises(ValueError, match="pass cas_dir explicitly"):
         find_cas(tmp_path)
 
 
 def test_find_cas_rejects_git_file(tmp_path):
     (tmp_path / ".git").write_text("gitdir: elsewhere\n")
 
-    with pytest.raises(InputError, match="not a directory"):
+    with pytest.raises(ValueError, match="not a directory"):
         find_cas(tmp_path)
 
 
@@ -250,7 +249,7 @@ def test_split_wayback():
 
 
 def test_split_wayback_rejects_non_capture():
-    with pytest.raises(InputError, match="not a wayback capture url"):
+    with pytest.raises(ValueError, match="not a wayback capture url"):
         split_wayback("wayback:https://web.archive.org/web/https://host/a")
 
 

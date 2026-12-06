@@ -1,13 +1,13 @@
 import email.message
 import io
+from contextlib import contextmanager
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.parse import parse_qs, quote
 
 import pytest
 
-from pkit.lib import Progress, aria2c
 from pkit.lib.http import HttpClient, HttpError, Response
-from pkit.lib.shell import ShellError
 from pkit.version import get_version
 
 
@@ -17,21 +17,11 @@ def write_config(tmp_path: Path, body: str, monkeypatch) -> None:
     monkeypatch.setenv("PKIT_CONFIG", str(config_file))
 
 
-@pytest.fixture
-def fake_aria2c(monkeypatch) -> list[dict]:
-    """The aria2c engine enabled, its download faked in its place.
-
-    Returns the recorded calls: each download's url plus its kwargs."""
-    calls: list[dict] = []
-
-    def fake_download(url, dest, **kwargs):
-        calls.append({"url": url, **kwargs})
-        Path(dest).write_bytes(b"x")
-        return Path(dest)
-
-    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
-    monkeypatch.setattr(aria2c, "download", fake_download)
-    return calls
+@contextmanager
+def _client(**kwargs):
+    """HttpClient is stateless (nothing to close); this keeps multi-object
+    with-blocks tidy in tests."""
+    yield HttpClient(**kwargs)
 
 
 def sent_headers(server) -> dict[str, str]:
@@ -42,7 +32,7 @@ def sent_headers(server) -> dict[str, str]:
 def test_request_returns_json(http_server):
     http_server.route("GET", "/thing", json={"a": 1})
 
-    with HttpClient() as http:
+    with _client() as http:
         response = http.request("GET", f"{http_server.url}/thing")
 
     assert response.status_code == 200
@@ -52,7 +42,7 @@ def test_request_returns_json(http_server):
 def test_request_sends_headers_and_params(http_server):
     http_server.route("GET", "/thing", json={})
 
-    with HttpClient(headers={"Accept": "application/json"}) as http:
+    with _client(headers={"Accept": "application/json"}) as http:
         http.request("GET", f"{http_server.url}/thing", params={"q": "x"})
 
     sent = http_server.requests[-1]
@@ -63,7 +53,7 @@ def test_request_sends_headers_and_params(http_server):
 def test_request_sends_default_user_agent(http_server):
     http_server.route("GET", "/thing", json={})
 
-    with HttpClient() as http:
+    with _client() as http:
         http.request("GET", f"{http_server.url}/thing")
 
     assert sent_headers(http_server)["user-agent"] == f"pkit/{get_version()}"
@@ -72,7 +62,7 @@ def test_request_sends_default_user_agent(http_server):
 def test_request_merges_per_call_headers(http_server):
     http_server.route("GET", "/thing", json={})
 
-    with HttpClient(headers={"Accept": "application/json"}) as http:
+    with _client(headers={"Accept": "application/json"}) as http:
         http.request("GET", f"{http_server.url}/thing", headers={"X-Trace": "1"})
 
     headers = sent_headers(http_server)
@@ -83,7 +73,7 @@ def test_request_merges_per_call_headers(http_server):
 def test_request_appends_params_to_existing_query(http_server):
     http_server.route("GET", "/thing", json={})
 
-    with HttpClient() as http:
+    with _client() as http:
         http.request("GET", f"{http_server.url}/thing?a=1", params={"b": "2"})
 
     assert http_server.requests[-1]["path"] == "/thing?a=1&b=2"
@@ -92,7 +82,7 @@ def test_request_appends_params_to_existing_query(http_server):
 def test_request_posts_form_data(http_server):
     http_server.route("POST", "/submit", json={"ok": True})
 
-    with HttpClient() as http:
+    with _client() as http:
         response = http.request(
             "POST", f"{http_server.url}/submit", data={"url": "http://x", "flag": 1}
         )
@@ -106,7 +96,7 @@ def test_request_posts_form_data(http_server):
 def test_request_maps_http_error_with_body(http_server):
     http_server.route("GET", "/thing", status=404, text="nope")
 
-    with HttpClient() as http, pytest.raises(HttpError) as exc:
+    with _client() as http, pytest.raises(HttpError) as exc:
         http.request("GET", f"{http_server.url}/thing")
 
     assert exc.value.status_code == 404
@@ -115,7 +105,7 @@ def test_request_maps_http_error_with_body(http_server):
 
 
 def test_unrouted_request_is_404(http_server):
-    with HttpClient() as http, pytest.raises(HttpError) as exc:
+    with _client() as http, pytest.raises(HttpError) as exc:
         http.request("GET", f"{http_server.url}/nowhere")
 
     assert exc.value.status_code == 404
@@ -124,7 +114,7 @@ def test_unrouted_request_is_404(http_server):
 def test_response_headers_get_is_case_insensitive(http_server):
     http_server.route("GET", "/thing", text="ok", headers={"X-Custom-Header": "yes"})
 
-    with HttpClient() as http:
+    with _client() as http:
         response = http.request("GET", f"{http_server.url}/thing")
 
     assert response.headers.get("x-custom-header") == "yes"
@@ -134,7 +124,7 @@ def test_response_json_raises_on_non_json_and_empty_bodies(http_server):
     http_server.route("GET", "/empty", text="")
     http_server.route("GET", "/plain", text="not json")
 
-    with HttpClient() as http:
+    with _client() as http:
         empty = http.request("GET", f"{http_server.url}/empty")
         plain = http.request("GET", f"{http_server.url}/plain")
 
@@ -146,7 +136,7 @@ def test_response_json_raises_on_non_json_and_empty_bodies(http_server):
 
 def test_request_maps_transport_error():
     # Port 1 on localhost is never listening: connection refused, no response.
-    with HttpClient() as http, pytest.raises(HttpError) as exc:
+    with _client() as http, pytest.raises(HttpError) as exc:
         http.request("GET", "http://127.0.0.1:1/thing")
 
     assert exc.value.status_code is None
@@ -155,7 +145,7 @@ def test_request_maps_transport_error():
 def test_request_default_timeout_applies(http_server):
     http_server.route("GET", "/slow", json={}, delay=1.0)
 
-    with HttpClient(timeout=0.2) as http, pytest.raises(HttpError) as exc:
+    with _client(timeout=0.2) as http, pytest.raises(HttpError) as exc:
         http.request("GET", f"{http_server.url}/slow")
 
     assert exc.value.status_code is None
@@ -165,17 +155,20 @@ def test_request_timeout_override_applies(http_server):
     """A per-call timeout wins over the (generous) client default."""
     http_server.route("GET", "/slow", json={}, delay=1.0)
 
-    with HttpClient(timeout=5.0) as http, pytest.raises(HttpError) as exc:
+    with _client(timeout=5.0) as http, pytest.raises(HttpError) as exc:
         http.request("GET", f"{http_server.url}/slow", timeout=0.2)
 
     assert exc.value.status_code is None
+
+
+# --- download: streaming, Range resume, inline progress ----------------------
 
 
 def test_download_writes_file(http_server, tmp_path):
     http_server.route("GET", "/thing", text="bytes")
 
     dest = tmp_path / "obj" / "file.bin"
-    with HttpClient() as http:
+    with _client() as http:
         assert http.download(f"{http_server.url}/thing", dest) == dest
 
     assert dest.read_bytes() == b"bytes"
@@ -184,28 +177,18 @@ def test_download_writes_file(http_server, tmp_path):
 def test_download_maps_http_error(http_server, tmp_path):
     http_server.route("GET", "/thing", status=500, text="exploded")
 
-    with HttpClient() as http, pytest.raises(HttpError) as exc:
+    with _client() as http, pytest.raises(HttpError) as exc:
         http.download(f"{http_server.url}/thing", tmp_path / "gone.bin")
 
     assert exc.value.status_code == 500
     assert not (tmp_path / "gone.bin").exists()
 
 
-def test_context_manager_closes_client(monkeypatch):
-    called = []
-    with HttpClient() as http:
-        monkeypatch.setattr(http, "close", lambda: called.append(True))
-    assert called == [True]
-
-
-# --- URL encoding -----------------------------------------------------------
-
-
 def test_request_percent_encodes_unicode_path(http_server):
     # The route key is the wire form: non-ASCII arrives percent-encoded.
     http_server.route("GET", "/caf%C3%A9/%E6%BC%A2", text="ok")
 
-    with HttpClient() as http:
+    with _client() as http:
         response = http.request("GET", f"{http_server.url}/café/漢")
 
     assert response.text == "ok"
@@ -215,7 +198,7 @@ def test_request_percent_encodes_unicode_path(http_server):
 def test_request_idna_encodes_unicode_host():
     """A non-ASCII host is IDNA-encoded, so the failure is the lookup (an
     HttpError), not an unencodable request line."""
-    with HttpClient(timeout=1.0) as http, pytest.raises(HttpError) as exc:
+    with _client(timeout=1.0) as http, pytest.raises(HttpError) as exc:
         http.request("GET", "http://exämple.invalid/thing")
 
     assert exc.value.status_code is None
@@ -241,14 +224,14 @@ def test_resolve_url_worker_proxy_is_idempotent():
 
 
 def test_resolve_url_plain_client_is_identity():
-    with HttpClient() as http:
+    with _client() as http:
         assert http.resolve_url("https://example.com/a") == "https://example.com/a"
 
 
 def test_request_routes_through_worker_proxy(http_server):
     http_server.route("GET", "/thing", text="ok")
 
-    with HttpClient(worker_proxy=f"{http_server.url}/?url=") as http:
+    with _client(worker_proxy=f"{http_server.url}/?url=") as http:
         response = http.request("GET", "https://example.com/thing")
 
     assert response.text == "ok"
@@ -261,20 +244,10 @@ def test_download_routes_through_worker_proxy(http_server, tmp_path):
     http_server.route("GET", "/thing", text="bytes")
     dest = tmp_path / "obj.bin"
 
-    with HttpClient(worker_proxy=f"{http_server.url}/?url=") as http:
+    with _client(worker_proxy=f"{http_server.url}/?url=") as http:
         assert http.download("https://example.com/thing", dest) == dest
 
     assert dest.read_bytes() == b"bytes"
-
-
-def test_download_aria2c_resolves_the_url_through_the_worker_proxy(fake_aria2c, tmp_path):
-    http = HttpClient(worker_proxy="https://worker.example/?url=")
-
-    http.download("https://example.com/thing", tmp_path / "f")
-
-    assert [call["url"] for call in fake_aria2c] == [
-        "https://worker.example/?url=https%3A%2F%2Fexample.com%2Fthing"
-    ]
 
 
 def test_request_redirect_keeps_authorization_on_worker_host(http_server):
@@ -282,7 +255,7 @@ def test_request_redirect_keeps_authorization_on_worker_host(http_server):
     http_server.route("GET", "/red", status=302, headers={"Location": "/next"})
     http_server.route("GET", "/next", text="ok")
 
-    with HttpClient(
+    with _client(
         worker_proxy=f"{http_server.url}/?url=", headers={"Authorization": "LOW key:secret"}
     ) as http:
         response = http.request("GET", "https://example.com/red")
@@ -297,7 +270,7 @@ def test_request_redirect_keeps_authorization_on_worker_host(http_server):
 def test_http_config_loads_worker_proxy(tmp_path, monkeypatch):
     write_config(tmp_path, '[http]\nworker_proxy = "https://p.example/?url="\n', monkeypatch)
 
-    with HttpClient() as http:
+    with _client() as http:
         assert http.worker_proxy == "https://p.example/?url="
         assert http.resolve_url("https://example.com/a") == (
             "https://p.example/?url=https%3A%2F%2Fexample.com%2Fa"
@@ -308,21 +281,21 @@ def test_http_config_env_overrides_toml(tmp_path, monkeypatch):
     write_config(tmp_path, '[http]\nworker_proxy = "https://p.example/?url="\n', monkeypatch)
     monkeypatch.setenv("PKIT_HTTP_WORKER_PROXY", "https://env.example/?url=")
 
-    with HttpClient() as http:
+    with _client() as http:
         assert http.worker_proxy == "https://env.example/?url="
 
 
 def test_explicit_worker_proxy_overrides_config(tmp_path, monkeypatch):
     write_config(tmp_path, '[http]\nworker_proxy = "https://p.example/?url="\n', monkeypatch)
 
-    with HttpClient(worker_proxy="https://caller.example/?url=") as http:
+    with _client(worker_proxy="https://caller.example/?url=") as http:
         assert http.worker_proxy == "https://caller.example/?url="
 
 
 def test_explicit_empty_worker_proxy_disables_config(tmp_path, monkeypatch):
     write_config(tmp_path, '[http]\nworker_proxy = "https://p.example/?url="\n', monkeypatch)
 
-    with HttpClient(worker_proxy="") as http:
+    with _client(worker_proxy="") as http:
         assert http.worker_proxy == ""
         assert http.resolve_url("https://example.com/a") == "https://example.com/a"
 
@@ -334,7 +307,7 @@ def test_request_follows_relative_redirect_through_worker_proxy(http_server):
     http_server.route("GET", "/red", status=302, headers={"Location": "/thing"})
     http_server.route("GET", "/thing", json={"ok": True})
 
-    with HttpClient(worker_proxy=f"{http_server.url}/?url=") as http:
+    with _client(worker_proxy=f"{http_server.url}/?url=") as http:
         response = http.request("GET", "https://example.com/red")
 
     assert response.json() == {"ok": True}
@@ -346,7 +319,7 @@ def test_request_follows_absolute_redirect_through_worker_proxy(http_server):
     http_server.route("GET", "/red", status=302, headers={"Location": "https://b.com/thing"})
     http_server.route("GET", "/thing", text="ok")
 
-    with HttpClient(worker_proxy=f"{http_server.url}/?url=") as http:
+    with _client(worker_proxy=f"{http_server.url}/?url=") as http:
         response = http.request("GET", "https://a.com/red")
 
     assert response.text == "ok"
@@ -357,7 +330,7 @@ def test_request_redirect_303_switches_post_to_get(http_server):
     http_server.route("POST", "/red", status=303, headers={"Location": "/thing"})
     http_server.route("GET", "/thing", json={"ok": True})
 
-    with HttpClient(worker_proxy=f"{http_server.url}/?url=") as http:
+    with _client(worker_proxy=f"{http_server.url}/?url=") as http:
         response = http.request("POST", "https://example.com/red", data={"a": 1})
 
     assert response.json() == {"ok": True}
@@ -370,7 +343,7 @@ def test_request_redirect_307_keeps_post_method_and_body(http_server):
     http_server.route("POST", "/red", status=307, headers={"Location": "/thing"})
     http_server.route("POST", "/thing", json={"ok": True})
 
-    with HttpClient(worker_proxy=f"{http_server.url}/?url=") as http:
+    with _client(worker_proxy=f"{http_server.url}/?url=") as http:
         response = http.request("POST", "https://example.com/red", data={"a": "1"})
 
     assert response.json() == {"ok": True}
@@ -384,7 +357,7 @@ def test_request_redirect_too_many_hops_raises(http_server):
     http_server.route("GET", "/loop", status=302, headers={"Location": "/loop"})
 
     with (
-        HttpClient(worker_proxy=f"{http_server.url}/?url=") as http,
+        _client(worker_proxy=f"{http_server.url}/?url=") as http,
         pytest.raises(HttpError) as exc,
     ):
         http.request("GET", "https://example.com/loop")
@@ -404,7 +377,7 @@ def test_request_plain_client_follows_redirects_and_drops_cross_host_auth(http_s
     )
     http_server.route("GET", "/other", text="ok")
 
-    with HttpClient(headers={"Authorization": "LOW key:secret"}) as http:
+    with _client(headers={"Authorization": "LOW key:secret"}) as http:
         response = http.request("GET", f"{http_server.url}/thing")
 
     assert response.text == "ok"
@@ -414,7 +387,7 @@ def test_request_plain_client_follows_redirects_and_drops_cross_host_auth(http_s
 def test_request_maps_transport_error_while_rewriting():
     # Port 1 on localhost is never listening: connection refused, no response.
     with (
-        HttpClient(worker_proxy="http://127.0.0.1:1/?url=") as http,
+        _client(worker_proxy="http://127.0.0.1:1/?url=") as http,
         pytest.raises(HttpError) as exc,
     ):
         http.request("GET", "https://example.com/thing")
@@ -426,7 +399,7 @@ def test_request_maps_http_error_while_rewriting(http_server):
     http_server.route("GET", "/thing", status=500, text="exploded")
 
     with (
-        HttpClient(worker_proxy=f"{http_server.url}/?url=") as http,
+        _client(worker_proxy=f"{http_server.url}/?url=") as http,
         pytest.raises(HttpError) as exc,
     ):
         http.request("GET", "https://example.com/thing")
@@ -438,7 +411,7 @@ def test_request_maps_http_error_while_rewriting(http_server):
 def test_request_redirect_without_location_returns_response(http_server):
     http_server.route("GET", "/thing", status=302, text="stuck")
 
-    with HttpClient(worker_proxy=f"{http_server.url}/?url=") as http:
+    with _client(worker_proxy=f"{http_server.url}/?url=") as http:
         response = http.request("GET", "https://example.com/thing")
 
     assert response.status_code == 302
@@ -457,10 +430,34 @@ def test_download_cleans_up_when_the_stream_dies(http_server, tmp_path):
         headers={"Content-Length": "4096", "Connection": "close"},
     )
 
-    with HttpClient(timeout=5) as http, pytest.raises(HttpError):
+    with _client(timeout=5) as http, pytest.raises(HttpError):
         http.download(f"{http_server.url}/truncated", tmp_path / "partial.bin")
 
     assert not (tmp_path / "partial.bin").exists()
+
+
+def test_download_keeps_partial_file_when_resuming(patch_transport, tmp_path):
+    """resume=True keeps the partial dest on disk for the next retry."""
+
+    class DyingBody(io.BytesIO):
+        """Serves one chunk, then the connection dies mid-body."""
+
+        def read(self, size: int | None = -1) -> bytes:
+            if self.tell():
+                raise IncompleteRead(b"", 1)
+            return super().read(size)
+
+    dest = tmp_path / "partial.bin"
+    dest.write_bytes(b"earlier ")
+
+    def handler(method, url, **kwargs):
+        return _range_response(206, {"Content-Range": "bytes 8-20/20"}, DyingBody(b"tail bytes"))
+
+    with _client() as http, pytest.raises(HttpError):
+        patch_transport(http, handler)
+        http.download("https://example.com/obj.bin", dest, resume=True)
+
+    assert dest.read_bytes() == b"earlier tail bytes"  # what arrived stays for the retry
 
 
 def test_download_cleans_up_on_unexpected_errors(patch_transport, tmp_path):
@@ -477,7 +474,7 @@ def test_download_cleans_up_on_unexpected_errors(patch_transport, tmp_path):
     def handler(method, url, **kwargs):
         return Response(200, email.message.Message(), ExplodingBody(b"bytes"))
 
-    with HttpClient() as http:
+    with _client() as http:
         patch_transport(http, handler)
         with pytest.raises(RuntimeError, match="boom"):
             http.download("https://example.com/thing", tmp_path / "partial.bin")
@@ -485,120 +482,158 @@ def test_download_cleans_up_on_unexpected_errors(patch_transport, tmp_path):
     assert not (tmp_path / "partial.bin").exists()
 
 
-# --- downloader: engine choice, aria2c path, progress -------------------------
+# --- Range resume: 206 append, 200 fallback, 416 completion ------------------
 
 
-def test_download_auto_uses_aria2c_when_available(fake_aria2c, tmp_path):
-    with HttpClient() as http:
-        assert http.download("https://example.com/thing", tmp_path / "f") == tmp_path / "f"
+def _range_response(status: int, headers: dict[str, str], body) -> Response:
+    message = email.message.Message()
+    for key, value in headers.items():
+        message[key] = value
+    stream = body if hasattr(body, "read") else io.BytesIO(body)
+    return Response(status, message, stream)
 
-    assert fake_aria2c[0]["url"] == "https://example.com/thing"
-    assert fake_aria2c[0]["user_agent"].startswith("pkit/")
-    assert (tmp_path / "f").read_bytes() == b"x"
+
+def test_download_resume_appends_on_verified_206(patch_transport, tmp_path):
+    """A 206 whose Content-Range matches the offset appends the tail."""
+    dest = tmp_path / "obj.bin"
+    dest.write_bytes(b"first-")
+
+    def handler(method, url, **kwargs):
+        headers = kwargs["headers"] or {}
+        assert headers["Range"] == "bytes=6-"
+        return _range_response(206, {"Content-Range": "bytes 6-11/12"}, b"half!")
+
+    with _client() as http:
+        patch_transport(http, handler)
+        assert http.download("https://example.com/obj.bin", dest, resume=True) == dest
+
+    assert dest.read_bytes() == b"first-half!"
 
 
-def test_download_auto_falls_back_to_http_without_aria2c(http_server, tmp_path):
+def test_download_resume_restarts_on_ignored_range(http_server, tmp_path):
+    """A 200 (server ignored the Range) truncates and streams from zero."""
+    http_server.route("GET", "/thing", text="whole new body")
+    dest = tmp_path / "obj.bin"
+    dest.write_bytes(b"stale partial")
+
+    with _client() as http:
+        http.download(f"{http_server.url}/thing", dest, resume=True)
+
+    assert dest.read_bytes() == b"whole new body"
+    # The Range request was sent for the stale offset (13 bytes).
+    assert http_server.requests[-1]["headers"]["Range"] == "bytes=13-"
+
+
+def test_download_resume_falls_back_on_mismatched_content_range(patch_transport, tmp_path):
+    """A 206 whose Content-Range names another offset restarts from zero."""
+    dest = tmp_path / "obj.bin"
+    dest.write_bytes(b"partial")
+
+    def handler(method, url, **kwargs):
+        return _range_response(206, {"Content-Range": "bytes 99-119/120"}, b"other")
+
+    with _client() as http:
+        patch_transport(http, handler)
+        http.download("https://example.com/obj.bin", dest, resume=True)
+
+    assert dest.read_bytes() == b"other"
+
+
+def test_download_resume_416_means_dest_complete(patch_transport, tmp_path):
+    """A 416 for a past-the-end range returns the dest as-is (caller hash-checks)."""
+    dest = tmp_path / "obj.bin"
+    dest.write_bytes(b"already complete")
+
+    def handler(method, url, **kwargs):
+        return _range_response(416, {}, b"range not satisfiable")
+
+    with _client() as http:
+        patch_transport(http, handler)
+        assert http.download("https://example.com/obj.bin", dest, resume=True) == dest
+
+    assert dest.read_bytes() == b"already complete"
+
+
+def test_download_without_partial_file_sends_no_range(http_server, tmp_path):
+    """No existing dest: a plain GET, no Range header."""
     http_server.route("GET", "/thing", text="bytes")
 
-    with HttpClient() as http:
-        assert http.download(f"{http_server.url}/thing", tmp_path / "f") == tmp_path / "f"
+    with _client() as http:
+        http.download(f"{http_server.url}/thing", tmp_path / "fresh.bin", resume=True)
 
-    assert (tmp_path / "f").read_bytes() == b"bytes"
-
-
-def test_download_http_pinned_ignores_available_aria2c(fake_aria2c, http_server, tmp_path):
-    http_server.route("GET", "/thing", text="bytes")
-
-    with HttpClient() as http:
-        assert (
-            http.download(f"{http_server.url}/thing", tmp_path / "f", downloader="http")
-            == tmp_path / "f"
-        )
-
-    assert fake_aria2c == []
-    assert (tmp_path / "f").read_bytes() == b"bytes"
+    assert "Range" not in http_server.requests[-1]["headers"]
+    assert (tmp_path / "fresh.bin").read_bytes() == b"bytes"
 
 
-def test_download_aria2c_pinned_but_missing_raises(monkeypatch, tmp_path):
-    with HttpClient() as http, pytest.raises(HttpError) as exc:
-        http.download("https://example.com/thing", tmp_path / "f", downloader="aria2c")
-
-    assert "aria2c is not installed" in str(exc.value)
+# --- inline TTY progress -----------------------------------------------------
 
 
-def test_download_rejects_unknown_downloader(http_server, tmp_path):
-    with HttpClient() as http, pytest.raises(ValueError):
-        http.download(f"{http_server.url}/thing", tmp_path / "f", downloader="curl")
+class FakeTTY(io.StringIO):
+    """A stderr that claims to be a terminal."""
+
+    def isatty(self) -> bool:
+        return True
 
 
-def test_download_downloader_env_config(fake_aria2c, http_server, tmp_path, monkeypatch):
-    """PKIT_HTTP_DOWNLOADER pins the engine without touching the call."""
-    monkeypatch.setenv("PKIT_HTTP_DOWNLOADER", "http")
-    http_server.route("GET", "/thing", text="bytes")
+def test_download_progress_writes_tty_lines(monkeypatch, patch_transport, tmp_path):
+    """A TTY stderr gets one carriage-returned line, closed with a newline."""
+    tty = FakeTTY()
+    monkeypatch.setattr("sys.stderr", tty)
 
-    with HttpClient() as http:
-        http.download(f"{http_server.url}/thing", tmp_path / "f")
+    def handler(method, url, **kwargs):
+        return _range_response(200, {"Content-Length": "10"}, b"0123456789")
 
-    assert fake_aria2c == []
-    assert (tmp_path / "f").read_bytes() == b"bytes"
+    with _client() as http:
+        patch_transport(http, handler)
+        http.download("https://example.com/thing", tmp_path / "f.bin")
 
-
-def test_download_aria2c_failure_maps_to_http_error(monkeypatch, tmp_path):
-    monkeypatch.setattr(aria2c, "which", lambda name: "/usr/bin/aria2c")
-    monkeypatch.setattr(
-        aria2c,
-        "download",
-        lambda url, dest, **kwargs: (_ for _ in ()).throw(
-            ShellError("aria2c exited 1: boom", returncode=1)
-        ),
-    )
-
-    with HttpClient() as http, pytest.raises(HttpError) as exc:
-        http.download("https://example.com/thing", tmp_path / "f")
-
-    assert "aria2c exited 1" in str(exc.value)
+    text = tty.getvalue()
+    assert "\r" in text
+    assert "10B" in text
+    assert text.endswith("\n")
 
 
-def test_download_forwards_progress_to_aria2c(fake_aria2c, tmp_path):
-    report = print
+def test_download_progress_true_writes_even_on_a_pipe(monkeypatch, patch_transport, tmp_path):
+    pipe = io.StringIO()
+    monkeypatch.setattr("sys.stderr", pipe)
 
-    with HttpClient() as http:
-        http.download("https://example.com/thing", tmp_path / "f", progress=report)
+    def handler(method, url, **kwargs):
+        return _range_response(200, {"Content-Length": "6"}, b"abcdef")
 
-    assert fake_aria2c[0]["progress"] is report
+    with _client() as http:
+        patch_transport(http, handler)
+        http.download("https://example.com/thing", tmp_path / "f.bin", progress=True)
 
-
-def test_download_http_reports_progress_samples(http_server, tmp_path):
-    http_server.route("GET", "/thing", text="0123456789")
-    samples: list[Progress] = []
-
-    with HttpClient() as http:
-        http.download(f"{http_server.url}/thing", tmp_path / "f", progress=samples.append)
-
-    assert samples[-1] == Progress(received=10, total=10, rate=samples[-1].rate, eta=None)
-    assert samples[0].total == 10
+    text = pipe.getvalue()
+    assert "\r" in text and "6B" in text and text.endswith("\n")
 
 
-def test_download_http_progress_without_total_is_unknown(http_server, tmp_path):
-    # A lying Content-Length ("not-a-number") reads as unknown size.
-    http_server.route("GET", "/thing", text="plain", headers={"Content-Length": "not-a-number"})
-    samples: list[Progress] = []
+def test_download_stays_silent_when_stderr_is_not_a_tty(
+    monkeypatch, patch_transport, tmp_path, capsys
+):
+    """Piped stderr (logs, batch runs) gets no progress output."""
+    pipe = io.StringIO()  # not a tty
+    monkeypatch.setattr("sys.stderr", pipe)
 
-    with HttpClient() as http:
-        http.download(f"{http_server.url}/thing", tmp_path / "f", progress=samples.append)
+    def handler(method, url, **kwargs):
+        return _range_response(200, {"Content-Length": "6"}, b"abcdef")
 
-    assert samples and all(sample.total is None for sample in samples)
+    with _client() as http:
+        patch_transport(http, handler)
+        http.download("https://example.com/thing", tmp_path / "f.bin")
 
-
-def test_download_http_error_leaves_no_dest(http_server, tmp_path):
-    http_server.route("GET", "/thing", status=500, text="exploded")
-
-    with HttpClient() as http, pytest.raises(HttpError):
-        http.download(f"{http_server.url}/thing", tmp_path / "gone.bin")
-
-    assert not (tmp_path / "gone.bin").exists()
+    assert pipe.getvalue() == ""
 
 
-def test_downloader_from_constructor_argument():
-    assert HttpClient(downloader="http").downloader == "http"
-    assert HttpClient().downloader == "auto"
+def test_download_progress_false_suppresses_tty(monkeypatch, patch_transport, tmp_path):
+    tty = FakeTTY()
+    monkeypatch.setattr("sys.stderr", tty)
+
+    def handler(method, url, **kwargs):
+        return _range_response(200, {"Content-Length": "6"}, b"abcdef")
+
+    with _client() as http:
+        patch_transport(http, handler)
+        http.download("https://example.com/thing", tmp_path / "f.bin", progress=False)
+
+    assert tty.getvalue() == ""

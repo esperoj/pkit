@@ -7,12 +7,14 @@ their magic: no shell strings, no attribute DSL, no piping language.
 import subprocess
 from collections.abc import Sequence
 
+from pkit.lib.errors import PkitError
+
 __all__ = ["CommandNotFound", "ShellError", "run"]
 
 _STDERR_TAIL = 5
 
 
-class ShellError(Exception):
+class ShellError(PkitError):
     """A command exited non-zero or timed out."""
 
     def __init__(self, message: str, *, returncode: int | None = None, stderr: str = "") -> None:
@@ -21,15 +23,20 @@ class ShellError(Exception):
         self.stderr = stderr
 
 
-class CommandNotFound(ShellError):
-    """The executable is not installed or not on PATH."""
+class CommandNotFound(FileNotFoundError):
+    """The executable is not installed or not on PATH.
+
+    An OSError, not a PkitError: a missing binary is a caller-fixable
+    setup problem (exit 2), not an operational failure.
+    """
 
 
 def run(args: Sequence[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     """Run a command without a shell and return its captured output.
 
-    Raises CommandNotFound when the binary is missing, ShellError on non-zero
-    exit or timeout. The stderr tail is included in the message so callers can
+    Raises CommandNotFound when the binary is missing (a FileNotFoundError,
+    so it maps to the usage exit code), ShellError on non-zero exit or
+    timeout. The stderr tail is included in the message so callers can
     surface a useful diagnostic without re-reading the process object.
     """
     if not args:

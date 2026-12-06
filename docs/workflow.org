@@ -15,14 +15,15 @@ make dev            # venv + locked dev dependencies + pkit (editable)
 make check          # format-check, lint, types, tests with coverage
 #+end_src
 
-~make dev~ is the only setup step. On a fresh clone (no lock files) it runs
+~make dev~ is the only setup step. On a fresh clone (no lock file) it runs
 ~make lock~ first. Otherwise it installs exactly the committed pins — one
 line per package, ~name==version~ — then adds ~pkit~ itself editable with
 ~--no-deps~: the project is never resolved, only installed.
 
-pkit has no runtime dependencies and no optional extras. ~pkit meta gui~
-runs a ~datasette~ command from ~PATH~; install and update it with its own
-tool (for example ~pipx install datasette~), outside pkit's locks.
+pkit has no runtime dependencies and no optional extras — there is no
+~requirements.txt~, only the dev lock. ~scripts/meta-gui~ runs a
+~datasette~ command from ~PATH~; install and update it with its own tool
+(for example ~pipx install datasette~), outside pkit's locks.
 
 * Locking
 
@@ -31,35 +32,30 @@ make lock       # keep current versions, resolve only what is new
 make upgrade    # re-resolve everything to the latest versions
 #+end_src
 
-Both run ~pip-compile~ directly against ~pyproject.toml~, so dependencies
-are declared in one place only, and write:
+Both run ~pip-compile~ directly against ~pyproject.toml~ (the ~dev~
+extra), so dependencies are declared in one place only, and write:
 
-- ~requirements.txt~ — runtime dependencies (currently empty: pkit has none)
-- ~requirements-dev.txt~ — runtime + dev dependencies (a superset)
+- ~requirements-dev.txt~ — the dev dependencies (pkit itself has none)
 
-The dev lock is compiled with ~-c requirements.txt~ so shared pins stay
-identical between the two files. Locks are plain version pins — no
+Locks are plain version pins — no
 artifact hashes — so ~make lock~ stays fast even on slow machines, and one
 committed lock works on every machine, Python and platform (x86_64,
 aarch64, Termux; 3.13-3.15): it records versions, not platform-specific
 artifacts. As usual for pip-compile, ~make lock~ reuses the versions
 already present in the lock files and only resolves what is new; ~make
 upgrade~ re-resolves from scratch. After editing dependencies in
-~pyproject.toml~, run ~make lock~ (or ~make upgrade~) and commit both
-files. Dependabot also watches the lock files monthly.
+~pyproject.toml~, run ~make lock~ (or ~make upgrade~) and commit the file.
+Dependabot also watches the lock file monthly.
 
 * Global install
 
 #+begin_src sh
-make install              # pipx venv: pkit + locked runtime deps
+make install              # pipx venv: pkit (it has no runtime deps)
 make uninstall
 #+end_src
 
-One pipx command, nothing resolved to "latest":
-
-~pipx install --force --pip-args='--constraint requirements.txt' .~ — ~pkit~
-plus every dependency constrained to the locked versions. Every version
-in the pipx venv comes from the committed lock; nothing floats.
+One pipx command: ~pipx install --force .~ installs ~pkit~ alone — there
+are no runtime dependencies to constrain or float.
 
 * Why ~pip-compile~ and not ~pip lock~ / ~pylock.toml~
 
@@ -77,7 +73,7 @@ artifacts — so a single lock works everywhere.
 
 ~.github/workflows/ci.yml~ runs ~make dev~ and ~make check~ on Python
 3.13, 3.14 and 3.15 — the same targets as local development, nothing
-extra. The committed lock files key the pip cache between runs.
+extra. The committed lock file keys the pip cache between runs.
 
 * Release
 

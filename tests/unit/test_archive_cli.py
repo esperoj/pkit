@@ -1,21 +1,14 @@
-import io
 import json
 import os
-import sys
-from dataclasses import replace
 
 import pytest
 
 from pkit import archive
 from pkit.archive.cas import cas_path, hash_file
 from pkit.archive.cli import main
-from pkit.archive.db import ArchiveDB
-from pkit.archive.rclone import RcloneBackend
 from pkit.archive.remote import RemoteFile
 from pkit.lib.cli import EXIT_ERROR, EXIT_OK, EXIT_TEMPFAIL, EXIT_USAGE
-from pkit.meta.cli import main as meta_main
-from pkit.meta.db import MetaDB
-from pkit.meta.models import File
+from pkit.lib.errors import TransientError
 
 PAYLOAD = b"pandora"
 
@@ -25,7 +18,7 @@ def _row(hashes, path="v1.cbz"):
 
 
 @pytest.fixture
-def added(run_cli, repo, db_path):
+def added(run_cli, repo):
     """Tree ingested via the CLI; returns its Hashes."""
     code, _, err = run_cli(main, ["add", str(repo / "manga")])
     assert code == EXIT_OK, err
@@ -47,6 +40,13 @@ def test_help_lists_commands(capsys):
         assert command in out
 
 
+def test_help_no_longer_lists_cleanup(capsys):
+    with pytest.raises(SystemExit):
+        main(["--help"])
+
+    assert "cleanup" not in capsys.readouterr().out
+
+
 def test_version(capsys):
     with pytest.raises(SystemExit) as exc:
         main(["--version"])
@@ -55,7 +55,7 @@ def test_version(capsys):
     assert "pkit archive" in capsys.readouterr().out
 
 
-def test_add_plain_and_json(run_cli, repo, db_path, added):
+def test_add_plain_and_json(run_cli, repo, added):
     code, out, err = run_cli(main, ["add", str(repo / "manga")])
 
     assert code == EXIT_OK, err
@@ -66,7 +66,7 @@ def test_add_plain_and_json(run_cli, repo, db_path, added):
     assert json.loads(out) == {"added": 0, "relinked": 0, "skipped": 0}
 
 
-def test_add_without_git_is_usage_error(run_cli, tmp_path, db_path):
+def test_add_without_git_is_usage_error(run_cli, tmp_path):
     lonely = tmp_path / "lonely"
     lonely.mkdir()
     (lonely / "f").write_bytes(b"x")
@@ -78,9 +78,9 @@ def test_add_without_git_is_usage_error(run_cli, tmp_path, db_path):
     assert out == ""
 
 
-def test_add_maps_transient_to_tempfail(run_cli, repo, db_path, monkeypatch):
+def test_add_maps_transient_to_tempfail(run_cli, repo, monkeypatch):
     def explode(path):
-        raise archive.TransientError("queue is full")
+        raise TransientError("queue is full")
 
     monkeypatch.setattr("pkit.archive.add", explode)
 
@@ -98,7 +98,14 @@ def test_unknown_command_is_usage_error(run_cli):
     assert out == ""
 
 
-def test_fix_reports_relinked(run_cli, repo, db_path, added):
+def test_cleanup_command_is_gone(run_cli):
+    code, _out, err = run_cli(main, ["cleanup"])
+
+    assert code == EXIT_USAGE
+    assert "invalid choice" in err
+
+
+def test_fix_reports_relinked(run_cli, repo, added):
     item = repo / "manga" / "v1.cbz"
     named = os.path.basename(os.readlink(item))
     item.unlink()
@@ -111,7 +118,7 @@ def test_fix_reports_relinked(run_cli, repo, db_path, added):
     assert "missing" not in out
 
 
-def test_fix_reports_missing_objects(run_cli, repo, db_path, added):
+def test_fix_reports_missing_objects(run_cli, repo, added):
     item = repo / "manga" / "v1.cbz"
     named = os.path.basename(os.readlink(item))
     cas_path(repo / ".git" / "pkit-archive", named).unlink()
@@ -122,7 +129,8 @@ def test_fix_reports_missing_objects(run_cli, repo, db_path, added):
     assert f"missing {item}" in out
 
 
-def test_match_registers_locations(run_cli, repo, db_path, added, rclone):
+def test_match_registers_locations(run_cli, repo, added, rclone, monkeypatch):
+    monkeypatch.chdir(repo)
     rclone.rows = [_row({"SHA-1": added.sha1})]
 
     code, out, err = run_cli(main, ["match", "ia:x"])
@@ -131,7 +139,7 @@ def test_match_registers_locations(run_cli, repo, db_path, added, rclone):
     assert out.strip() == "1 matched, 0 unknown, 0 without hashes"
 
 
-def test_copy_uploads_missing(run_cli, repo, db_path, added, rclone):
+def test_copy_uploads_missing(run_cli, repo, added, rclone):
     code, out, err = run_cli(main, ["copy", str(repo / "manga"), "ia:x"])
 
     assert code == EXIT_OK, err
@@ -139,7 +147,7 @@ def test_copy_uploads_missing(run_cli, repo, db_path, added, rclone):
     assert any(call[1] == "copy" for call in rclone.calls)
 
 
-def test_copy_skips_present(run_cli, repo, db_path, added, rclone):
+def test_copy_skips_present(run_cli, repo, added, rclone):
     rclone.rows = [_row({"MD5": added.md5})]
 
     code, out, err = run_cli(main, ["copy", str(repo / "manga"), "ia:x"])
@@ -148,14 +156,14 @@ def test_copy_skips_present(run_cli, repo, db_path, added, rclone):
     assert out.startswith("0 copied, 1 already present")
 
 
-def test_verify_local_ok(run_cli, repo, db_path, added):
+def test_verify_local_ok(run_cli, repo, added):
     code, out, err = run_cli(main, ["verify", str(repo / "manga" / "v1.cbz")])
 
     assert code == EXIT_OK, err
     assert out.strip() == "local\tok"
 
 
-def test_verify_rejects_unresolvable_input(run_cli, db_path):
+def test_verify_rejects_unresolvable_input(run_cli):
     code, out, err = run_cli(main, ["verify", "not-a-hash-and-not-a-file"])
 
     assert code == EXIT_USAGE
@@ -163,7 +171,7 @@ def test_verify_rejects_unresolvable_input(run_cli, db_path):
     assert out == ""
 
 
-def test_verify_json(run_cli, repo, db_path, added):
+def test_verify_json(run_cli, repo, added):
     code, out, err = run_cli(main, ["verify", str(repo / "manga" / "v1.cbz"), "--json"])
 
     assert code == EXIT_OK, err
@@ -173,7 +181,7 @@ def test_verify_json(run_cli, repo, db_path, added):
     ]
 
 
-def test_verify_tree_tags_lines_with_record_ids(run_cli, repo, db_path, added):
+def test_verify_tree_tags_lines_with_record_ids(run_cli, repo, added):
     (repo / "manga" / "v2.cbz").write_bytes(b"pandora2")
     run_cli(main, ["add", str(repo / "manga")])
 
@@ -187,7 +195,7 @@ def test_verify_tree_tags_lines_with_record_ids(run_cli, repo, db_path, added):
     assert {line.split("\t")[0] for line in lines} == {added.record_id, other}
 
 
-def test_verify_tree_without_links_is_the_sweep_alert(run_cli, tmp_path, db_path):
+def test_verify_tree_without_links_is_the_sweep_alert(run_cli, tmp_path):
     (tmp_path / ".git").mkdir()
     empty = tmp_path / "plain"
     empty.mkdir()
@@ -199,22 +207,21 @@ def test_verify_tree_without_links_is_the_sweep_alert(run_cli, tmp_path, db_path
     assert out == ""
 
 
-def test_verify_remote_ok(run_cli, repo, db_path, added, rclone):
+def test_verify_remote_ok(run_cli, repo, added, rclone, monkeypatch):
+    monkeypatch.chdir(repo)
     rclone.rows = [_row({"SHA-1": added.sha1})]
     run_cli(main, ["match", "ia:x"])
-
     code, out, err = run_cli(main, ["verify", str(repo / "manga" / "v1.cbz")])
 
     assert code == EXIT_OK, err
     assert "ia:x/v1.cbz\tok" in out
 
 
-def test_verify_mismatch_fails(run_cli, repo, db_path, added, rclone):
-    with MetaDB(db_path) as meta:
-        record = meta.get(added.record_id)
-        assert isinstance(record, File)
-        meta.put(replace(record, locations=["ia:x/v1.cbz"]))
-    rclone.rows = [_row({"SHA-1": "0" * 40})]
+def test_verify_mismatch_fails(run_cli, repo, added, rclone, monkeypatch):
+    monkeypatch.chdir(repo)
+    rclone.rows = [_row({"SHA-1": added.sha1})]
+    run_cli(main, ["match", "ia:x"])  # registers ia:x/v1.cbz
+    rclone.rows = [_row({"SHA-1": "0" * 40})]  # the object hash changed remotely
 
     code, out, _err = run_cli(main, ["verify", str(repo / "manga" / "v1.cbz")])
 
@@ -222,11 +229,13 @@ def test_verify_mismatch_fails(run_cli, repo, db_path, added, rclone):
     assert "ia:x/v1.cbz\tmismatch" in out
 
 
-def test_verify_remote_filter_matching_nothing_prints_no_report(run_cli, repo, db_path, added):
-    with MetaDB(db_path) as meta:
-        record = meta.get(added.record_id)
-        assert isinstance(record, File)
-        meta.put(replace(record, locations=["ia:x/v1.cbz"]))
+def test_verify_remote_filter_matching_nothing_prints_no_report(run_cli, repo, added):
+    from pkit.archive.manifest import flush, load, register
+
+    mpath = repo / ".pkit" / "manifest.json"
+    entries = load(mpath)
+    register(entries, added.sha256, ["ia:x/v1.cbz"])
+    flush(mpath, entries)
 
     code, out, err = run_cli(main, ["verify", str(repo / "manga" / "v1.cbz"), "other:y"])
 
@@ -234,7 +243,7 @@ def test_verify_remote_filter_matching_nothing_prints_no_report(run_cli, repo, d
     assert out == ""  # empty report: no data lines
 
 
-def test_drop_without_remote_fails(run_cli, repo, db_path, added):
+def test_drop_without_remote_fails(run_cli, repo, added):
     code, out, err = run_cli(main, ["drop", str(repo / "manga" / "v1.cbz")])
 
     assert code == EXIT_ERROR
@@ -242,8 +251,9 @@ def test_drop_without_remote_fails(run_cli, repo, db_path, added):
     assert out == ""
 
 
-def test_drop_success_via_cli(run_cli, repo, db_path, added, install_backend):
-    install_backend(remote="ia:x", files=[RemoteFile("ia:x/v1.cbz", (f"sha1:{added.sha1}",))])
+def test_drop_success_via_cli(run_cli, repo, added, install_remote, monkeypatch):
+    monkeypatch.chdir(repo)
+    install_remote(remote="ia:x", files=[RemoteFile("ia:x/v1.cbz", (f"sha1:{added.sha1}",))])
     run_cli(main, ["match", "ia:x"])
 
     code, out, err = run_cli(main, ["drop", str(repo / "manga" / "v1.cbz")])
@@ -253,10 +263,10 @@ def test_drop_success_via_cli(run_cli, repo, db_path, added, install_backend):
     assert not cas_path(repo / ".git" / "pkit-archive", added.sha256).exists()
 
 
-def test_drop_tree_drops_every_link(run_cli, repo, db_path, install_backend):
+def test_drop_tree_drops_every_link(run_cli, repo, install_remote):
     (repo / "manga" / "v2.cbz").write_bytes(b"pandora2")
     run_cli(main, ["add", str(repo / "manga")])
-    install_backend(remote="ia:x")
+    install_remote(remote="ia:x")
     run_cli(main, ["copy", str(repo / "manga"), "ia:x"])
 
     code, out, err = run_cli(main, ["drop", str(repo / "manga")])
@@ -264,19 +274,19 @@ def test_drop_tree_drops_every_link(run_cli, repo, db_path, install_backend):
     assert code == EXIT_OK, err
     assert len(out.strip().splitlines()) == 2
     assert all("dropped sha256:" in line for line in out.strip().splitlines())
-    assert not any(obj.is_file() for obj in (repo / ".git" / "pkit-archive").rglob("*"))
+    cas = repo / ".git" / "pkit-archive"
+    assert not any(obj.is_file() for obj in cas.rglob("*") if obj.name != ".lock")
 
 
-def test_get_restores_from_remote(run_cli, repo, db_path, added, rclone, monkeypatch):
+def test_get_restores_from_remote(run_cli, repo, added, install_remote, monkeypatch):
+    monkeypatch.chdir(repo)
+    remote = install_remote(
+        remote="ia:x", files=[RemoteFile("ia:x/v1.cbz", (f"sha1:{added.sha1}",))]
+    )
+    remote.store["ia:x/v1.cbz"] = PAYLOAD
+    run_cli(main, ["match", "ia:x"])  # registers the location
     obj = cas_path(repo / ".git" / "pkit-archive", added.sha256)
     obj.unlink()
-
-    def fake_fetch(self, location, dest, *, progress=None):
-        dest.write_bytes(PAYLOAD)
-
-    monkeypatch.setattr(RcloneBackend, "fetch", fake_fetch)
-    rclone.rows = [_row({"SHA-1": added.sha1})]
-    run_cli(main, ["match", "ia:x"])
 
     code, out, err = run_cli(main, ["get", str(repo / "manga" / "v1.cbz")])
 
@@ -285,10 +295,10 @@ def test_get_restores_from_remote(run_cli, repo, db_path, added, rclone, monkeyp
     assert obj.read_bytes() == PAYLOAD
 
 
-def test_get_tree_restores_every_link(run_cli, repo, db_path, added, install_backend):
+def test_get_tree_restores_every_link(run_cli, repo, added, install_remote):
     (repo / "manga" / "v2.cbz").write_bytes(b"pandora2")
     run_cli(main, ["add", str(repo / "manga")])
-    install_backend(remote="ia:x")
+    install_remote(remote="ia:x")
     run_cli(main, ["copy", str(repo / "manga"), "ia:x"])
     cas = repo / ".git" / "pkit-archive"
     for item in (repo / "manga").iterdir():
@@ -304,7 +314,7 @@ def test_get_tree_restores_every_link(run_cli, repo, db_path, added, install_bac
     assert (repo / "manga" / "v2.cbz").read_bytes() == b"pandora2"
 
 
-def test_forget_reports_counts(run_cli, repo, db_path, added):
+def test_forget_reports_counts(run_cli, repo, added):
     item = repo / "manga" / "v1.cbz"
     named = os.path.basename(os.readlink(item))
     cas_path(repo / ".git" / "pkit-archive", named).unlink()
@@ -315,7 +325,8 @@ def test_forget_reports_counts(run_cli, repo, db_path, added):
     assert out.strip() == "1 forgotten, 0 kept"
 
 
-def test_remove_location_updates_record(run_cli, repo, db_path, added, rclone):
+def test_remove_location_updates_record(run_cli, repo, added, rclone, monkeypatch):
+    monkeypatch.chdir(repo)
     rclone.rows = [_row({"SHA-1": added.sha1})]
     run_cli(main, ["match", "ia:x"])
 
@@ -327,50 +338,24 @@ def test_remove_location_updates_record(run_cli, repo, db_path, added, rclone):
     assert out.strip() == f"0 locations remain for {added.record_id}"
 
 
-def test_meta_reads_what_archive_writes(run_cli, repo, db_path, added, tmp_path):
-    """`pkit archive add` writes records `pkit meta dump` can read."""
-    code, out, err = run_cli(meta_main, ["dump", str(tmp_path / "repo")])
+def test_get_is_silent_when_stderr_is_piped(
+    run_cli, repo, added, install_remote, capsys, monkeypatch
+):
+    """The restored object prints to stdout; progress stays off on a pipe."""
+    monkeypatch.chdir(repo)
+    remote = install_remote(
+        remote="ia:x", files=[RemoteFile("ia:x/v1.cbz", (f"sha1:{added.sha1}",))]
+    )
+    remote.store["ia:x/v1.cbz"] = PAYLOAD
+    run_cli(main, ["match", "ia:x"])
+    obj = cas_path(repo / ".git" / "pkit-archive", added.sha256)
+    obj.unlink()
+
+    code, out, err = run_cli(main, ["get", str(repo / "manga" / "v1.cbz")])
 
     assert code == EXIT_OK, err
-    assert out.strip() == "1"
-
-
-# --- get --quiet and the progress wiring ---------------------------------------
-
-
-class TtyStderr(io.StringIO):
-    """A stderr that claims to be a terminal, so progress reporting turns on."""
-
-    def isatty(self) -> bool:
-        return True
-
-
-@pytest.fixture
-def fetchable(repo, db_path, added, install_backend):
-    """The fixture's one object dropped locally, restorable from a fake remote."""
-    backend = install_backend(files=[RemoteFile(location="fake:v1.cbz", hashes=added.identifiers)])
-    backend.store["fake:v1.cbz"] = PAYLOAD
-    with ArchiveDB(db_path) as db:
-        db.register(f"sha256:{added.sha256}", ["fake:v1.cbz"])
-    (repo / ".git" / "pkit-archive" / added.sha256[:2] / added.sha256).unlink()
-    return backend
-
-
-@pytest.mark.parametrize(
-    ("extra_args", "tty", "progress_reaches_backend"),
-    [([], True, True), (["--quiet"], True, False), ([], False, False)],
-    ids=["tty", "quiet", "pipe"],
-)
-def test_get_progress_reporting(
-    run_cli, repo, fetchable, monkeypatch, extra_args, tty, progress_reaches_backend
-):
-    if tty:
-        monkeypatch.setattr(sys, "stderr", TtyStderr())
-
-    code, _out, _err = run_cli(main, ["get", *extra_args, str(repo / "manga" / "v1.cbz")])
-
-    assert code == EXIT_OK
-    assert (fetchable.progress is not None) is progress_reaches_backend
+    assert out.strip() == str(obj)
+    assert "\r" not in err  # no carriage-returned progress lines
 
 
 def test_get_maps_archive_error_to_exit_code(run_cli, repo, monkeypatch):

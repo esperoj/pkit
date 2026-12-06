@@ -6,12 +6,9 @@ import pytest
 
 from pkit.lib.cli import EXIT_ERROR, EXIT_OK, EXIT_USAGE
 from pkit.meta import config as meta_config
-from pkit.meta import gui
 from pkit.meta.cli import main
 from pkit.meta.db import MetaDB
-from pkit.meta.models import File, Person, Text
-
-ID = "sha256:" + "a" * 64
+from pkit.meta.models import Person, Software, Text
 
 
 def test_no_args_is_help(capsys):
@@ -41,13 +38,13 @@ def test_version(capsys):
 def test_dump_prints_count(run_cli, db_path, tmp_path):
     repo = tmp_path / "repo"
     with MetaDB(db_path) as meta:
-        meta.put(File(id=ID, size=3, locations=["ia:item/a"]))
+        meta.put(Software(id="s1", title="Abyss", kind="game"))
 
     code, out, err = run_cli(main, ["dump", str(repo)])
 
     assert code == EXIT_OK, err
     assert out.strip() == "1"
-    assert json.loads((repo / "files.json").read_text())[0]["id"] == ID
+    assert json.loads((repo / "software.json").read_text())[0]["id"] == "s1"
 
 
 def test_load_prints_count_and_restores(run_cli, db_path, tmp_path):
@@ -71,7 +68,7 @@ def test_load_prints_count_and_restores(run_cli, db_path, tmp_path):
 def test_dump_load_round_trip(run_cli, db_path, tmp_path):
     repo = tmp_path / "repo"
     with MetaDB(db_path) as meta:
-        meta.put(File(id=ID, size=1, locations=["ia:item/a"]))
+        meta.put(Software(id="s1", title="Abyss", kind="game"))
 
     code, out, err = run_cli(main, ["dump", str(repo)])
     assert code == EXIT_OK, err
@@ -83,9 +80,9 @@ def test_dump_load_round_trip(run_cli, db_path, tmp_path):
     assert out.strip() == "1"
 
     with MetaDB(db_path) as meta:
-        record = meta.get(ID)
-    assert isinstance(record, File)
-    assert record.locations == ["ia:item/a"]
+        record = meta.get("s1")
+    assert isinstance(record, Software)
+    assert record.title == "Abyss"
 
 
 def test_dump_repo_path_is_a_file_is_usage_error(run_cli, db_path, tmp_path):
@@ -157,7 +154,7 @@ def test_load_invalid_toml_lang_is_usage_error(run_cli, db_path, tmp_path, monke
 
 def test_validate_clean_database_is_silent(run_cli, db_path):
     with MetaDB(db_path) as meta:
-        meta.put(File(id=ID, size=3))
+        meta.put(Text(id="t1", title="x"))
 
     code, out, err = run_cli(main, ["validate"])
 
@@ -192,7 +189,6 @@ def test_migrate_prints_applied_names(run_cli, db_path):
 
     assert code == EXIT_OK, err
     assert out.splitlines() == [
-        "0001_files.sql",
         "0002_persons.sql",
         "0003_texts.sql",
         "0004_text_authors.sql",
@@ -240,7 +236,7 @@ def test_migrate_unreachable_database_is_usage_error(run_cli, db_path, tmp_path,
 def test_validate_and_dump_use_readonly_connections(run_cli, db_path, monkeypatch):
     """Read-only commands must not write even on connect (parallel sweeps)."""
     with MetaDB(db_path) as meta:
-        meta.put(File(id=ID, size=3))
+        meta.put(Text(id="t1", title="x"))
 
     statements: list[str] = []
     real_connect = sqlite3.connect
@@ -383,28 +379,4 @@ def test_find_empty_result_is_silent(run_cli, db_path):
     code, out, err = run_cli(main, ["find", "text"])
 
     assert code == EXIT_OK, err
-    assert out == ""
-
-
-def test_gui_passes_options(run_cli, monkeypatch, db_path):
-    """The thin shell: options in, one gui() call out."""
-    calls: dict[str, object] = {}
-    monkeypatch.setattr(gui, "gui", lambda **kwargs: calls.update(kwargs) or 0)
-
-    code, _out, err = run_cli(
-        main,
-        ["gui", "--host", "127.0.0.2", "--port", "9001", "--plugins-dir", "/plugins"],
-    )
-
-    assert code == EXIT_OK, err
-    assert calls == {"host": "127.0.0.2", "port": 9001, "plugins_dir": "/plugins"}
-
-
-def test_gui_without_datasette_is_a_usage_error(run_cli, monkeypatch, db_path):
-    monkeypatch.setattr(gui.shutil, "which", lambda name: None)
-
-    code, out, err = run_cli(main, ["gui"])
-
-    assert code == EXIT_USAGE
-    assert "not installed or not on PATH" in err
     assert out == ""

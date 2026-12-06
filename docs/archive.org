@@ -4,16 +4,34 @@ Personal archive manager, inspired by git-annex. A library and a thin CLI.
 
 * Model
 
-| Layer                 | Holds                                   |
-|-----------------------+-----------------------------------------|
-| git                   | names, folders, history (symlinks are committed) |
-| ~.git/pkit-archive/~  | local content, named by sha256, mode ~0444~ |
-| meta ~files~ table    | content identity + *remote* locations   |
+| Layer                  | Holds                                           |
+|------------------------+-------------------------------------------------|
+| git                    | names, folders, history (symlinks and ~.pkit~ are committed) |
+| ~.git/pkit-archive/~   | local content, named by sha256, mode ~0444~     |
+| ~.pkit/manifest.json~  | content identity + *remote* locations            |
 
 Tree entries are *relative symlinks* into the CAS. The target basename is the
 hash, so renames, moves and a changed CAS root never lose identity. Local paths
-are never stored in the database; the record keeps only ~name~, the tree name
-~add~ first saw the content under.
+and names are never stored in the manifest: git + symlinks already own paths
+and names, and the manifest stays zero-noise in git diffs.
+
+The manifest is one flat JSON object keyed by the bare sha256 hex digest,
+sorted keys, no timestamps:
+
+#+begin_src json
+{
+  "5a7b2e91…": {"size": 7, "sha1": "3e1ee0f…", "md5": "1da7ee7…", "locations": ["ia:x/v1.cbz"]}
+}
+#+end_src
+
+No SQLite, no sync with ~pkit.meta~: it is discovered by walking up from the
+target path (or the current directory when no path is given) to the nearest
+~.git~ directory. Read-only commands (~find~, ~verify~, ~fix~) read it without
+any lock — safe under GNU parallel. Mutating commands (~add~, ~copy~,
+~match~, ~forget~, ~remove_location~, ~get~) hold an ~fcntl.flock~ on
+~<cas>/.lock~ for the whole read-modify-write and flush atomically (temp
+file + fsync + ~os.replace~); ~copy~ and ~get~ flush in a ~try/finally~ so a
+mid-batch failure never loses completed work.
 
 Objects are read-only from creation. Permissions stop mutation; the location
 log stops deletion.
@@ -30,48 +48,46 @@ archive.copy(manga, "ia:pandora-hearts")  # check dest, upload missing, register
 archive.match("ia:pandora-hearts")  # register existing copies, no transfer
 archive.verify(manga)  # report local + remote integrity
 archive.drop(manga)  # delete local copy after proving a remote
-archive.get(manga)  # fetch it back, verified
+archive.get(manga)  # fetch it back, verified and resumable
 #+end_src
 
 * CLI
 
 #+begin_src text
-pkit archive add PATH...               # ingest: CAS, symlinks, records
+pkit archive add PATH...               # ingest: CAS, symlinks, manifest
 pkit archive fix PATH                  # re-point links, re-assert perms
 pkit archive copy PATH REMOTE           # transfer missing, register
 pkit archive match REMOTE               # register known content, no transfer
 pkit archive verify PATH [REMOTE...]    # report local + remote integrity
-pkit archive find [PATH] [FILTERS]      # list ids: a path's, or the database's
+pkit archive find [PATH] [FILTERS]      # list ids: a path's, or the manifest's
 pkit archive drop PATH                  # delete local copy once a remote is proven
-pkit archive get PATH [REMOTE] [--quiet] # restore a verified copy, with progress
-pkit archive forget PATH                # delete records for dangling links
+pkit archive get PATH [REMOTE]          # restore a verified copy, with progress
+pkit archive forget PATH                # delete entries for dangling links
 pkit archive remove-location PATH LOCATION
-pkit archive cleanup [--age 35d] [--dry-run] # delete old staged files
 #+end_src
 
 Every command takes ~--json~ for structured output. Plain output is one
 summary line (plus data lines: checks for ~verify~, ids for ~find~,
 missing paths for ~fix~, registered locations for ~copy~). ~verify~ prints
 ~location<TAB>status~ per check and exits 1 when any check is not ~ok~ —
-that is the alert a sweep looks for. The database comes from ~[meta]~
-config; the CAS root is found by walking up to ~.git~ (override with
-~cas_dir=~ in the library, or place a ~.git~ directory above the tree).
+that is the alert a sweep looks for. The manifest and the CAS root are
+found by walking up to ~.git~ (override with ~manifest_path=~ / ~cas_dir=~
+in the library, or place a ~.git~ directory above the tree).
 
 * Functions
 
 | Function                          | Purpose                                                                 |
 |-----------------------------------+-------------------------------------------------------------------------|
-| ~add(path)~                       | hash, move into CAS, symlink, register (records ~name~). Never follows foreign symlinks. |
-| ~fix(path)~                       | re-point links at the current CAS, re-assert ~0444~. No DB, no network. |
+| ~add(path)~                       | hash, move into CAS, symlink, register. Never follows foreign symlinks. |
+| ~fix(path)~                       | re-point links at the current CAS, re-assert ~0444~. No manifest, no network. |
 | ~copy(path, remote)~              | list dest once, transfer only missing, register. Meaningful names.      |
 | ~match(remote)~                   | list dest once, register hashes already known. No transfer.             |
 | ~verify(path, remotes=())~        | report ~ok~ / ~mismatch~ / ~missing~ / ~unknown~ per record. Never prunes. |
-| ~find(path=None, location=None, days=None, ...)~ | list file records: a path's ids, or the database's, filtered; the selector for sweeps. |
+| ~find(path=None, location=None, days=None, ...)~ | list entries: a path's ids, or the whole manifest, filtered; the selector for sweeps. |
 | ~drop(path)~                      | verify one remote live, then delete the object. Link stays dangling.    |
-| ~get(path, remote=None, progress=None)~ | restore an object; the download is verified before it enters the CAS. |
-| ~forget(path)~                    | delete records for dangling links. Refuses while the object exists.     |
+| ~get(path, remote=None)~           | restore an object; the download is verified before it enters the CAS. |
+| ~forget(path)~                    | delete entries for dangling links. Refuses while the object exists.     |
 | ~remove_location(path, location)~ | manual cleanup after a verify report.                                   |
-| ~cleanup(age="35d", dry_run=False)~ | delete staged files older than the safety window.                      |
 
 Every path argument accepts a tree (one result per CAS link under it), a
 single file (even dangling), a CAS path, or a ~sha256:<hex>~ id.
@@ -79,7 +95,7 @@ single file (even dangling), a CAS path, or a ~sha256:<hex>~ id.
 results. ~verify~ treats ~"local"~ as a pseudo-location, so remote-only
 checks need no local content.
 
-All functions accept ~db_path=~ and ~cas_dir=~ overrides; the remaining
+All functions accept ~manifest_path=~ and ~cas_dir=~ overrides; the remaining
 settings (~[archive] wayback_url~, ~[http]~, ~[wayback]~) are read from
 ~pkit.lib.config~ — no per-call config paths.
 
@@ -90,7 +106,10 @@ settings (~[archive] wayback_url~, ~[http]~, ~[wayback]~) are read from
 | ~name:path~      | rclone (~ia:~, ~s3:~, ~gdrive:~, …). Listing, copy, hash check. |
 | ~wayback:prefix~ | CDX listing, staging upload, SPN2 capture.             |
 
-~wayback:~ is reserved; do not name an rclone remote that.
+~wayback:~ is reserved; do not name an rclone remote that. Both are
+stateless operations: rclone goes through ~pkit.lib.rclone~, wayback
+builds one ~WaybackClient~ / ~HttpClient~ pair per command call and passes
+it into ~verify_wayback~ / ~fetch_wayback~ — never one per location.
 
 Wayback locations are full capture URLs with a timestamp, because one URL can
 hold different content over time:
@@ -103,19 +122,19 @@ CDX digests are base32 SHA1, converted to hex and matched against the ~sha1:~
 identifier. Only ~200~ captures are used, and only the oldest capture per
 (content, URL) is kept, so re-matching is idempotent.
 
-* Downloads and progress
+* Downloads, resume and progress
 
-~get~ downloads through ~pkit.lib.http~'s ~downloader~ choice: ~auto~
-(default) uses ~aria2c~ when it is installed — resume, connections, its own
-retries — and falls back to the stdlib HTTP client otherwise. Pin the
-engine with the ~[http]~ section (~downloader = "http"~) or
-~$PKIT_HTTP_DOWNLOADER~; ~downloader="http"|"aria2c"|"auto"~ on the
-~HttpClient.download~ call wins over both.
+~get~ downloads through the stdlib ~HttpClient~ only: no download engine,
+no ~aria2c~. Downloads stage in ~<cas>/tmp/<sha256>.part~ and resume with
+HTTP ~Range~ from the partial file — a dropped connection or a Ctrl-C
+keeps the ~.part~ so the retry continues instead of restarting; a
+finished-but-wrong hash deletes the ~.part~ before the next candidate is
+tried. The verified object only then moves into ~<cas>/<aa>/<sha256>~.
 
-Unless ~--quiet~ is passed, ~pkit archive get~ shows a progress line on
-stderr (~12.3MiB/20MiB 61% 2.5MiB/s ETA:3s~) whenever stderr is a
-terminal — pipes and logs stay clean. Progress is diagnostics only; the
-download is always re-verified by hash before it enters the CAS.
+Progress is one compact line on stderr (~12.3MiB/20MiB 61% 2.5MiB/s~)
+whenever stderr is a terminal — pipes and logs stay clean, so there is no
+~--quiet~ to pass. Progress is diagnostics only; the download is always
+re-verified by hash before it enters the CAS.
 
 * Config
 
@@ -129,11 +148,10 @@ worker_proxy = ""                 # or wrap wayback URLs in a worker proxy, "...
 
 [http]
 worker_proxy = ""                 # global transport wrapper, ".../?url="
-downloader = "auto"               # auto | aria2c | http (auto prefers aria2c)
 #+end_src
 
-~PKIT_ARCHIVE_WAYBACK_URL~, ~PKIT_WAYBACK_HOST~, ~PKIT_WAYBACK_WORKER_PROXY~,
-~PKIT_HTTP_WORKER_PROXY~ and ~PKIT_HTTP_DOWNLOADER~ override them. Stored
+~PKIT_ARCHIVE_WAYBACK_URL~, ~PKIT_WAYBACK_HOST~,
+~PKIT_WAYBACK_WORKER_PROXY~ and ~PKIT_HTTP_WORKER_PROXY~ override them. Stored
 ~wayback:~ locations are always canonical ~https://web.archive.org/...~ URLs;
 the mirror host or either proxy only rewrites requests at the transport layer
 (see [[file:wayback.org][docs/wayback.org]]).
@@ -144,21 +162,21 @@ only the Wayback capture is.
 
 * Find and sweep
 
-~find~ is the light wrapper over the records database — a selector, never
+~find~ is the light wrapper over the manifest — a selector, never
 a doer: it resolves ~path~ exactly like ~verify~ (a tree — one id per
 CAS link, deduped — a file, a CAS path or a ~sha256:<hex>~ id) or lists
-every file record, then filters:
+every entry, then filters:
 
 - ~--location PREFIX~ — only records carrying a location starting with it
   (~wayback:~, ~ia:~, ...).
 - ~--days N~ — with it, only wayback captures older than N days (the CDX
   index lags; after about a month, look again); implies
   ~--location wayback:~.
-- ~--sort~, ~--limit~, ~--offset~ — db.find()'s vocabulary (~-updated_at~
-  default; ~-size~, ~created_at~, ...).
+- ~--sort~, ~--limit~, ~--offset~ — in-memory over the loaded manifest:
+  ~id~, ~-id~, ~size~, ~-size~ (default ~id~).
 
-Plain output is one record id per line, ~--json~ the full records; a
-read-only connection, so parallel work never contends for the write lock.
+Plain output is one record id per line, ~--json~ the full entries; a
+read-only pass, so parallel work never waits on the manifest lock.
 Pipe the ids into ~verify~ or any other tool:
 
 #+begin_src sh
@@ -186,7 +204,7 @@ pkit archive find ~/manga |
 #+end_src
 
 2. *Re-verify the index* — captures older than ~32 days~ get a second
-   look, straight from the database (no tree walk):
+   look, straight from the manifest (no tree walk):
 
 #+begin_src sh
 pkit archive find --location wayback: --days 32 |
@@ -194,13 +212,14 @@ pkit archive find --location wayback: --days 32 |
     -- 'pkit archive verify {} wayback:'
 #+end_src
 
-3. *Reclaim the stage* — once re-verification has had its window, delete the
-   staged copies older than ~35 days~ (rclone does the age filtering;
-   ~--dry-run~ reports first):
+3. *Reclaim the stage* — once re-verification has had its window, delete
+   the staged copies older than ~35 days~ directly with rclone (it does
+   the age filtering; nothing younger is touched). There is no
+   ~pkit archive cleanup~ any more:
 
 #+begin_src sh
-pkit archive cleanup --dry-run         # e.g. "7 staged files older than 35d ..."
-pkit archive cleanup                   # --age 35d
+rclone delete --min-age 35d pkit-archive:            # add --dry-run to report first
+rclone lsf --recursive --files-only --min-age 35d pkit-archive:  # what it would hit
 #+end_src
 
 #+begin_src sh
@@ -209,8 +228,8 @@ scripts/archive-pack -r age1... -s 100M big-dir/   # zip, encrypted, chunked
 
 See [[file:scripts.org][docs/scripts.org]]. ~drop~ always verifies one location live, so an
 unverified registration can never authorize a deletion. ~verify~ and
-~find~ open the database read-only, so parallel sweeps never
-contend for the SQLite write lock.
+~find~ read the manifest without any lock, so parallel sweeps never
+contend with each other.
 
 * Git workflow
 
@@ -220,24 +239,18 @@ git mv old new && python -c "from pkit import archive; archive.fix('.')"
 
 ~git mv~ renames a link without rewriting its target, so run ~fix~ afterwards.
 Keep the repository and CAS on a filesystem that supports symlinks (Termux home
-does; ~/sdcard~ does not).
+does; ~/sdcard~ does not). ~.pkit/manifest.json~ is committed with the tree,
+and ~archive add~ refuses paths inside ~.pkit~ just as it refuses the CAS.
 
 * Errors
 
-~InputError~ (bad input, missing prerequisite), ~TransientError~ (retry later),
-~ArchiveError~ (everything else). Results are frozen dataclasses.
+The shared model: ~ValueError~ (bad input, missing prerequisite — exit 2),
+~pkit.lib.TransientError~ (retry later — exit 75), ~ArchiveError~
+(everything else — exit 1). Results are frozen dataclasses.
 
 * Sync between machines
 
-#+begin_src python
-from pkit.meta import dump, load
-
-dump.dump("~/records")  # records -> JSON repo (commit it)
-load.load("~/records")  # JSON repo -> records on the other machine
-#+end_src
-
-Or from the shell: ~pkit meta dump~ / ~pkit meta load~
-(see [[file:meta.org][docs/meta.org]]).
-
-The CAS is per-machine; the record repo is shared. Wayback locations can be
-rebuilt from CDX alone if the database is lost.
+The CAS is per-machine; the manifest is committed with the repo, so it
+travels with ~git push~ / ~git pull~ — no extra sync step. Wayback
+locations can be rebuilt from CDX alone if the manifest is ever lost:
+~pkit archive match wayback:<prefix>~ re-registers them.

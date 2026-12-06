@@ -3,32 +3,68 @@
 BusyBox-style personal CLI toolkit: one ~pkit~ command, three tools
 (~archive~, ~meta~, ~wayback~), zero runtime dependencies.
 
-Values: durability, simplicity, borrowed standards over novelty.
+Values: Personal, Small-Scale, Pragmatic (80/20), Simplicity, Longevity,
+Frugal, Automation-First.
 
 * 1. Philosophy
 
-*Borrow standards, never invent.* Unix CLI conventions, Python SDK conventions
-(exceptions for failure, return values for success), pytest, PEP 8/257,
-stdlib first. No custom error taxonomies, no bespoke JSON error metadata.
+*Personal and small-scale.* Built for one person's data and machines; a
+prototype personal toolkit for digital preservation *and personal
+automation workflows* — not exclusively preservation, and not for anyone
+else's scale.
 
-*80/20 pragmatism.* Solve the real problem cleanly. No plugin systems, no DI,
-no logging frameworks, no metrics, no excessive option flags.
+*Pragmatic (80/20).* Solve the real problem cleanly; skip the other 20%.
+No plugin systems, no DI, no logging frameworks, no metrics, no excessive
+option flags. The boring solution that ships beats the elegant one that
+doesn't.
+
+*Borrow standards, never invent.* Unix CLI conventions, Python SDK
+conventions (exceptions for failure, return values for success), pytest,
+PEP 8/257, stdlib first. No custom error taxonomies, no bespoke JSON
+error metadata.
 
 *Minimal simplicity.* Best code is code that doesn't exist. Functions over
-classes when stateless. Dataclasses over custom objects. Small modules, one
-responsibility. Every abstraction earns its place.
+classes when stateless. Dataclasses over custom objects. Small modules,
+one responsibility. Every abstraction earns its place.
 
-*Unix philosophy.* stdout = data. stderr = diagnostics. exit codes = scripts.
-stdin = piping. Success → print result to stdout, exit 0. Failure → short
-diagnostic to stderr, exit non-zero.
+*Frugal.* Zero runtime dependencies, no servers, no daemons, no
+subscriptions. Stdlib HTTP with Range resume instead of download engines;
+a JSON manifest instead of a database where plain JSON is enough.
+
+*Automation-First.* Every command is designed to run from a script or
+~batch-run~ under GNU parallel: exit codes carry meaning (2 fixable, 75
+retry), stdout stays data, and reads never contend with writes.
 
 *Longevity.* Stable Python features, mature libraries, obvious boundaries,
 easy deletion. Avoid: trendy deps, over-clever typing, internal DSLs.
+Data stays readable in 20 years with plain POSIX/git/JSON/SQLite tools.
 
 *Scope discipline.* A helper that generalizes beyond pkit belongs to the
 system layer, not this project. ~batch-run~ graduated to ~system~'s ~bin~
 module for exactly that reason; pkit keeps only the scripts that know its
-own archive artifacts.
+own artifacts.
+
+* Design Gate (Humans & AI)
+
+*Rule 0:* audit every request against this philosophy BEFORE designing or
+writing code. If a request adds bloat, duplicates a simple shell/CLI
+call, or introduces speculative abstractions, STOP, push back, and
+propose the simpler alternative — even when the user explicitly asked
+for the bloated version.
+
+Gate checklist, in order:
+
+1. Can this be a documented pipeline or a 1-line external CLI call?
+2. Does it introduce a speculative abstraction/protocol for a single
+   implementation?
+3. Can it be pure functions + plain data instead of class hierarchies,
+   decorators, or new exception trees?
+4. Will the data stay readable in 20 years with plain POSIX/git/JSON/
+   SQLite tools?
+5. Do the tests prove real contracts/invariants rather than chasing
+   artificial branch coverage?
+
+A "no" on any of these is a design bug, not a style preference.
 
 * 2. Architecture
 
@@ -37,30 +73,33 @@ pkit/
 ├── cli.py               # BusyBox dispatcher (no argparse needed)
 ├── version.py           # version from installed distribution metadata
 ├── lib/                 # shared kernel, tool-agnostic (the ONLY shared home)
-│   ├── aria2c.py        # aria2c wrapper: resumable downloads, progress
-│   ├── cli.py           # exit codes, emit, fail, progress, run_tool
-│   ├── config.py        # TOML file + environment, one precedence rule
-│   ├── http.py          # HttpClient: transport, timeout, HttpError, URL rewriting, downloader
-│   ├── rclone.py        # rclone wrapper: run, exit-code mapping, lsjson, delete
+│   ├── cli.py           # exit codes, emit, fail, exit_code_for, run_tool
+│   ├── config.py        # TOML file + environment, resolve_worker_proxy
+│   ├── errors.py        # PkitError, TransientError: the shared error model
+│   ├── http.py          # HttpClient: transport, HttpError, Range resume, TTY progress
+│   ├── rclone.py        # rclone wrapper: run, exit-code mapping, lsjson
 │   ├── shell.py         # run external commands
 │   ├── sql.py           # SQL builders: quoting, placeholders, filters, sorts, upserts
 │   └── sqlite.py        # connect, migrations, the Database base class
 ├── meta/
-│   ├── cli.py           # dump / load / migrate / validate / find / gui
-│   ├── config.py, db.py, models.py, serialize.py, gui.py
+│   ├── cli.py           # dump / load / migrate / validate / find
+│   ├── config.py, db.py, models.py, serialize.py
 │   ├── dump.py, load.py, source.py
-│   ├── wikidata/        # extract.py (entity->values), plans.py, client.py
+│   ├── wikidata/        # extract.py (primitives+decode), language.py, plans.py, client.py
 │   └── migrations/      # one table per .sql file
 ├── archive/
-│   ├── cli.py           # add/fix/copy/match/verify/find/drop/get/forget/cleanup/...
-│   └── cas.py, db.py, errors.py, remote.py, rclone.py, wayback.py
+│   ├── cli.py           # add/fix/copy/match/verify/find/drop/get/forget/...
+│   ├── manifest.py      # .pkit/manifest.json: the repo-local location log
+│   ├── cas.py, errors.py, remote.py, rclone.py, wayback.py
 └── wayback/
-    ├── cli.py           # save, cdx query/list/export (thin, argparse)
+    ├── cli.py           # save, cdx (thin, argparse)
     └── client.py        # Wayback SDK client
 
 docs/                    # practical guides: meta, archive, wayback, workflow, scripts
 scripts/                 # project workflow helpers, outside the package
-└── archive-pack
+├── archive-pack
+├── meta-gui
+└── batch-run
 #+end_src
 
 Every tool has three entry points (console script ~pkit-<tool>~, BusyBox
@@ -76,44 +115,52 @@ One package, four independently liftable parts — checked by
 lib       (kernel; imports stdlib + pkit.version only)
 wayback   (standalone SDK; imports lib)
 meta      (records data layer; imports lib)
-archive   (CAS + location log; imports lib, wayback and meta)
+archive   (CAS + manifest; imports lib and wayback only — never meta, never sqlite3)
 #+end_src
 
-Nothing imports upward, and the tools' SDKs stay peers: the only cross-tool
-edges are archive's declared downward ones — meta (the location log lives
-in the records database) and wayback (captures and CDX listings go through
-its client). Each part could be lifted out as its own small project with
-~pkit.lib~ beneath it; until that day arrives, one install keeps the
-personal scale honest.
+Nothing imports upward, and the tools' SDKs stay peers: the only
+cross-tool edge is archive's declared downward one to wayback (captures
+and CDX listings go through its client). ~archive~ owns its repo-local
+~.pkit/manifest.json~ — plain JSON, no database — so each part lifts out
+with ~pkit.lib~ beneath it.
 
 ** Boundaries
 
 | Rule                          |                                                                        |
 |-------------------------------+------------------------------------------------------------------------|
 | SDK modules (~client.py~, ~db.py~) | Must NOT print, or know stdout/stderr/exit codes                 |
-| ~lib/*~                       | Tool-agnostic only; general wrappers (~aria2c~, ~rclone~) live beside it; scripts may import ~pkit.lib~ directly |
-| External-tool wrappers        | ~lib/aria2c.py~ and ~lib/rclone.py~ wrap the CLI; ~archive/rclone.py~ only adapts rows/Hashes onto them |
+| ~lib/*~                       | Tool-agnostic only; general wrappers (~rclone~) live beside it; scripts may import ~pkit.lib~ directly |
+| External-tool wrappers        | ~lib/rclone.py~ wraps the CLI; ~archive/rclone.py~ only adapts rows/Hashes onto them |
 | Wikidata                       | Stays in ~pkit.meta~: it maps onto record models, so it is not a lib wrapper |
 | URL rewriting                 | ~lib/http.py~ owns the global ~worker_proxy~; tool hosts (a Wayback mirror) stay in the tool's client |
-| Optional dependencies          | None. ~datasette~ is an external command found on ~PATH~ for ~pkit meta gui~, never imported |
+| Optional dependencies          | None. ~datasette~ is an external command found on ~PATH~ for ~scripts/meta-gui~, never imported |
+| Error model                   | stdlib ~ValueError~/~OSError~ for caller-fixable problems, ~PkitError~/~TransientError~ (shared) for operational ones; no per-tool taxonomies |
 | Version                       | Lives in ~pyproject.toml~; ~pkit.version.get_version()~ reads the installed metadata |
 | Version bumps                 | Via ~make bump VERSION=x.y.z~ / ~make release VERSION=x.y.z~; never by hand |
 
+** Where code goes (3-tier placement)
+
+| Tier            | What lives there                                              |
+|-----------------+---------------------------------------------------------------|
+| system ~bin/~   | generic wrappers useful outside pkit (~batch-run~ lives there now) |
+| ~scripts/~      | thin glue combining pkit with external commands (~archive-pack~, ~meta-gui~) |
+| ~pkit/<tool>~   | state, invariants, protocols, or complex parsing              |
+
 ** SDK layer (library-only)
 
-Success returns frozen dataclasses; failure raises typed exceptions. HTTP via
-~pkit.lib.http.HttpClient~; external commands via ~pkit.lib.shell.run~; whole
-downloads via ~pkit.lib.aria2c~ (~HttpClient.download~ with ~downloader=auto~
-prefers it, falling back to the stdlib client when it is not installed);
-rclone via ~pkit.lib.rclone~.
-Clients are context managers and accept an injected ~http=~ so tests can
-substitute a fake per instance.
+Success returns frozen dataclasses; failure raises the shared error
+types. HTTP via ~pkit.lib.http.HttpClient~; external commands via
+~pkit.lib.shell.run~; rclone via ~pkit.lib.rclone~. Stateless helpers are
+plain functions or classes with no ~close()~ — only real OS handles
+(~pkit.lib.sqlite.Database~) are context managers.
 
 ** CLI layer (thin)
 
 stdlib argparse; ~main(argv) -> int~ built on ~pkit.lib.cli.run_tool~.
-Parse args → call SDK → print to stdout or fail to stderr → return the exit
-code. ~--json~ affects success output only.
+Parse args → call SDK → print to stdout or fail to stderr → return the
+exit code. ~--json~ affects success output only. Failures map through
+~pkit.lib.cli.exit_code_for~: ValueError/OSError → 2,
+TransientError/HttpError-transient → 75, the rest → 1.
 
 * 3. Contracts
 
@@ -130,7 +177,8 @@ code. ~--json~ affects success output only.
 
 - *stdout*: data only. Plain = one useful value or summary line. JSON =
   structured success object.
-- *stderr*: short human-readable diagnostics (~Error: No target URL provided.~).
+- *stderr*: short human-readable diagnostics (~Error: No target URL provided.~)
+  and, on a TTY, inline download progress (never on a pipe).
 - *stdin*: when a command's primary argument is omitted or ~-~, read the
   first non-empty line (e.g. ~echo https://example.com | pkit wayback save~).
   An interactive TTY never blocks.
@@ -146,7 +194,7 @@ non-obvious abbreviations, cute names, generic names (~manager~, ~handler~).
 * 5. Dependencies
 
 stdlib first; pkit has zero runtime dependencies and zero optional extras.
-~pkit meta gui~ shells out to a ~datasette~ binary found on ~PATH~; it is
+~scripts/meta-gui~ shells out to a ~datasette~ binary found on ~PATH~; it is
 installed and updated outside pkit. A dependency is accepted only if it
 removes significant code *and* is stable. Packaging stays in the pip family:
 ~venv~ + ~pip~ + ~pip-tools~ + ~pipx~ (see [[file:docs/workflow.org][docs/workflow.org]]).
@@ -156,20 +204,22 @@ removes significant code *and* is stable. Packaging stays in the pip family:
 pytest (parallel by default through ~pytest-xdist~: ~make test~ runs
 ~-n auto~, ~PYARGS="-n0"~ goes serial), fakes only at boundaries pkit does not
 own: the network transport (~FakeHttpClient~ in ~tests/conftest.py~), the
-aria2c and rclone binaries, remote backends, the datasette spawn. sqlite and
-the filesystem are always real. CLI tests call ~main([...])~ directly via the
-~run_cli~ fixture; ~tests/integration~ runs the full flows in-process;
+rclone binary, the archive remote operations. sqlite, the manifest, the CAS
+and the filesystem are always real. CLI tests call ~main([...])~ directly via
+the ~run_cli~ fixture; ~tests/integration~ runs the full flows in-process;
 ~tests/e2e~ runs the shipped entry points as real processes (argv, pipes,
 exit codes, the process boundary).
 
 A few meaningful tests > many brittle tests. Tests serve as executable
-documentation of the contract.
+documentation of the contract. Coverage is visible (~--cov~) but not
+enforced at any threshold: tests prove contracts, not branch counts.
 
 * 7. Docs
 
 Short and practical, examples over narrative: this guide,
 [[file:docs/meta.org][docs/meta.org]], [[file:docs/archive.org][docs/archive.org]],
 [[file:docs/wayback.org][docs/wayback.org]], [[file:docs/scripts.org][docs/scripts.org]],
-[[file:docs/workflow.org][docs/workflow.org]].
+[[file:docs/workflow.org][docs/workflow.org]]. Root ~AGENTS.md~ mirrors the
+Design Gate so coding agents read it first.
 
 *When in doubt: smaller, simpler, more boring.*

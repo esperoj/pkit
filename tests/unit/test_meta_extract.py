@@ -18,13 +18,13 @@ from pkit.meta.wikidata.extract import (
     has_class,
     item_ids,
     kind_of,
+    matches_lang,
+    normalize_lang,
+    pick_text,
 )
 from pkit.meta.wikidata.language import (
     LanguageRule,
     description,
-    matches_lang,
-    normalize_lang,
-    pick_text,
 )
 
 PERSON_LANGUAGE = LanguageRule(code_prop="P103", text_prop="P1559", text_key="name")

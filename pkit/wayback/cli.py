@@ -4,14 +4,14 @@
     pkit-wayback save URL          # same tool, standalone entry
     python -m pkit.wayback save URL
 
-    pkit wayback cdx query URL     # every capture, tab-separated
-    pkit wayback cdx list URL      # one row per distinct payload
-    pkit wayback cdx export URL    # every capture as CSV
+    pkit wayback cdx [URL]         # every capture, tab-separated
+        [--match-type exact|prefix|host|domain] [--limit N] [--distinct]
+        [--format tsv|csv|json]
 
 Tool options come before the command; command options after it:
 
     pkit wayback --key K --secret S save --json URL
-    pkit wayback cdx query --match-type prefix https://host/dir/
+    pkit wayback cdx --match-type prefix --distinct --format csv https://host/dir/
 """
 
 import argparse
@@ -21,11 +21,10 @@ import sys
 from collections.abc import Sequence
 
 from pkit.lib.cli import (
-    EXIT_ERROR,
     EXIT_OK,
-    EXIT_TEMPFAIL,
     EXIT_USAGE,
     emit,
+    exit_code_for,
     fail,
     read_stdin_line,
     run_tool,
@@ -37,14 +36,9 @@ from pkit.wayback.client import (
     DEFAULT_LOCK_FILE,
     ENV_ACCESS_KEY,
     ENV_SECRET_KEY,
-    AuthError,
     CdxCapture,
-    InputError,
-    JobTimeoutError,
-    RateLimitError,
     SaveOptions,
     WaybackClient,
-    WaybackError,
     distinct_captures,
 )
 
@@ -54,23 +48,7 @@ DESCRIPTION = "Save URLs to the Wayback Machine (SPN2)."
 
 _OPTION_FIELDS = {field.name for field in dataclasses.fields(SaveOptions)}
 _DEFAULTS = SaveOptions()
-
-
-def _exit_code_for_error(exc: Exception) -> int:
-    """Map SDK exceptions to stable CLI exit codes.
-
-    Exit-code contract:
-
-        0   success
-        1   unknown / unexpected failure
-        2   usage/input/auth/config error, user can fix
-        75  temporary failure, retry later
-    """
-    if isinstance(exc, (InputError, AuthError)):
-        return EXIT_USAGE
-    if isinstance(exc, (RateLimitError, JobTimeoutError)):
-        return EXIT_TEMPFAIL
-    return EXIT_ERROR
+_FORMATS = ("tsv", "csv", "json")
 
 
 def _add_flag(parser: argparse.ArgumentParser, name: str, help_text: str) -> None:
@@ -153,46 +131,33 @@ def _build_parser() -> argparse.ArgumentParser:
     save.set_defaults(func=_save)
 
     cdx = sub.add_parser("cdx", help="Query the CDX index of captures for a URL.")
-    cdx_sub = cdx.add_subparsers(dest="cdx_command", required=True, metavar="COMMAND")
-
-    query = cdx_sub.add_parser(
-        "query", help="Every capture of one URL, one tab-separated line each."
-    )
-    _add_cdx_common(query)
-    query.add_argument(
+    cdx.add_argument("url", nargs="?", default=None, help="Target URL; omit or '-' to read stdin.")
+    cdx.add_argument(
         "--match-type",
         default="exact",
         help="CDX match type: exact (default), prefix, host or domain.",
     )
-    query.add_argument("--limit", type=int, default=None, help="Stop after N captures.")
-    query.set_defaults(func=_cdx_query)
-
-    listing = cdx_sub.add_parser(
-        "list", help="One line per distinct payload: the oldest capture per (URL, digest)."
+    cdx.add_argument("--limit", type=int, default=None, help="Stop after N captures.")
+    cdx.add_argument(
+        "--distinct",
+        action="store_true",
+        help="One line per distinct payload: the oldest capture per (URL, digest).",
     )
-    _add_cdx_common(listing)
-    listing.set_defaults(func=_cdx_list)
-
-    export = cdx_sub.add_parser(
-        "export", help="Every capture as CSV (the CDX fields verbatim, stdout)."
+    cdx.add_argument(
+        "--format",
+        dest="format",
+        default="tsv",
+        choices=_FORMATS,
+        help="Output format (default: tsv).",
     )
-    export.add_argument(
-        "url", nargs="?", default=None, help="Target URL; omit or '-' to read stdin."
+    cdx.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Alias for --format json.",
     )
-    export.add_argument(
-        "--match-type",
-        default="exact",
-        help="CDX match type: exact (default), prefix, host or domain.",
-    )
-    export.add_argument("--limit", type=int, default=None, help="Stop after N captures.")
-    export.set_defaults(func=_cdx_export)
+    cdx.set_defaults(func=_cdx)
     return parser
-
-
-def _add_cdx_common(sub: argparse.ArgumentParser) -> None:
-    """The flags every cdx subcommand shares."""
-    sub.add_argument("url", nargs="?", default=None, help="Target URL; omit or '-' to read stdin.")
-    sub.add_argument("--json", dest="json_output", action="store_true", help="Output JSON.")
 
 
 def _make_client(args: argparse.Namespace) -> WaybackClient:
@@ -217,18 +182,18 @@ def _save(args: argparse.Namespace) -> int:
         return fail("No target URL provided.", exit_code=EXIT_USAGE)
 
     opts = SaveOptions(**{name: getattr(args, name) for name in _OPTION_FIELDS})
-    with _make_client(args) as client:
-        try:
-            result = client.save_url(url, opts=opts)
-        except WaybackError as exc:
-            return fail(str(exc), exit_code=_exit_code_for_error(exc))
+    client = _make_client(args)
+    try:
+        result = client.save_url(url, opts=opts)
+    except Exception as exc:  # noqa: BLE001 - one diagnostic, one exit code
+        return fail(str(exc), exit_code=exit_code_for(exc))
     emit(result, result.archive_url, json_output=args.json_output)
     return EXIT_OK
 
 
 def _target_url(args: argparse.Namespace) -> str | None:
     """The cdx target: the argument, or the first stdin line."""
-    url = None if getattr(args, "url", None) in (None, "-") else args.url
+    url = None if args.url in (None, "-") else args.url
     if url is None:
         url = read_stdin_line()
     return url or None
@@ -245,52 +210,28 @@ def _plain_captures(captures: Sequence[CdxCapture]) -> str | None:
     )
 
 
-def _cdx_report(args: argparse.Namespace, *, distinct: bool = False) -> int:
-    """One cdx listing as plain or JSON output (query and list)."""
+def _cdx(args: argparse.Namespace) -> int:
+    """One cdx query as tsv, csv or json; --distinct keeps one row per payload."""
     url = _target_url(args)
     if url is None:
         return fail("No target URL provided.", exit_code=EXIT_USAGE)
-    with _make_client(args) as client:
-        try:
-            captures = client.cdx(
-                url,
-                match_type=getattr(args, "match_type", "exact"),
-                limit=getattr(args, "limit", None),
-            )
-        except WaybackError as exc:
-            return fail(str(exc), exit_code=_exit_code_for_error(exc))
-    if distinct:
+    client = _make_client(args)
+    try:
+        captures = client.cdx(url, match_type=args.match_type, limit=args.limit)
+    except Exception as exc:  # noqa: BLE001 - one diagnostic, one exit code
+        return fail(str(exc), exit_code=exit_code_for(exc))
+    if args.distinct:
         captures = distinct_captures(captures)
-    emit(captures, _plain_captures(captures), json_output=args.json_output)
-    return EXIT_OK
-
-
-def _cdx_query(args: argparse.Namespace) -> int:
-    return _cdx_report(args)
-
-
-def _cdx_list(args: argparse.Namespace) -> int:
-    return _cdx_report(args, distinct=True)
-
-
-def _cdx_export(args: argparse.Namespace) -> int:
-    """CSV to stdout: the CDX fields verbatim, one row per capture."""
-    url = _target_url(args)
-    if url is None:
-        return fail("No target URL provided.", exit_code=EXIT_USAGE)
-    with _make_client(args) as client:
-        try:
-            captures = client.cdx(
-                url,
-                match_type=args.match_type,
-                limit=args.limit,
-            )
-        except WaybackError as exc:
-            return fail(str(exc), exit_code=_exit_code_for_error(exc))
-    writer = csv.writer(sys.stdout)
-    writer.writerow(CDX_FIELDS.split(","))
-    for capture in captures:
-        writer.writerow(dataclasses.astuple(capture))
+    fmt = "json" if args.json_output else args.format
+    if fmt == "json":
+        emit(captures, None, json_output=True)
+    elif fmt == "csv":
+        writer = csv.writer(sys.stdout)
+        writer.writerow(CDX_FIELDS.split(","))
+        for capture in captures:
+            writer.writerow(dataclasses.astuple(capture))
+    else:
+        emit(captures, _plain_captures(captures), json_output=False)
     return EXIT_OK
 
 

@@ -14,7 +14,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from pkit.archive.errors import InputError
 from pkit.lib import CHUNK_SIZE
 
 __all__ = [
@@ -37,6 +36,7 @@ __all__ = [
 CAS_DIRNAME = "pkit-archive"
 OBJECT_MODE = 0o444
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
+_SKIP_DIRNAMES = frozenset({".git", ".pkit"})
 
 
 @dataclass(frozen=True)
@@ -91,8 +91,8 @@ def find_cas(path: Path, cas_dir: str | Path | None = None) -> Path:
         if git.is_dir():
             return git / CAS_DIRNAME
         if git.exists():
-            raise InputError(f"{git} is not a directory; pass cas_dir explicitly")
-    raise InputError(f"no .git directory above {path}; pass cas_dir explicitly")
+            raise ValueError(f"{git} is not a directory; pass cas_dir explicitly")
+    raise ValueError(f"no .git directory above {path}; pass cas_dir explicitly")
 
 
 def cas_path(cas_dir: Path, sha256: str) -> Path:
@@ -126,7 +126,7 @@ def make_link(link: Path, obj: Path) -> bool:
             return False
         link.unlink()
     elif link.exists():
-        raise InputError(f"{link} exists and is not a symlink")
+        raise ValueError(f"{link} exists and is not a symlink")
     link.parent.mkdir(parents=True, exist_ok=True)
     link.symlink_to(target)
     return True
@@ -168,14 +168,14 @@ def ingest(source: Path, cas_dir: Path, hashes: Hashes) -> Path:
 
 
 def walk_files(root: Path) -> Iterator[Path]:
-    """Yield regular files and symlinks without following symlinks and without .git."""
+    """Yield regular files and symlinks without following symlinks, without .git/.pkit."""
     if root.is_symlink() or root.is_file():
         yield root
         return
     if not root.is_dir():
-        raise InputError(f"not a file or directory: {root}")
+        raise ValueError(f"not a file or directory: {root}")
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(name for name in dirnames if name != ".git")
+        dirnames[:] = sorted(name for name in dirnames if name not in _SKIP_DIRNAMES)
         for name in sorted(filenames):
             item = Path(dirpath) / name
             if item.is_symlink() or item.is_file():

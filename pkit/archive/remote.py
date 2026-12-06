@@ -9,8 +9,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
-from pkit.archive.errors import InputError
-
 __all__ = [
     "WAYBACK",
     "RemoteFile",
@@ -43,7 +41,7 @@ def split_wayback(location: str) -> tuple[str, str]:
     head, marker, original = location.removeprefix(WAYBACK).partition("id_/")
     timestamp = head.rsplit("/", 1)[-1]
     if not marker or not original or not timestamp:
-        raise InputError(f"not a wayback capture url: {location}")
+        raise ValueError(f"not a wayback capture url: {location}")
     return timestamp, original
 
 
@@ -52,7 +50,7 @@ def _capture_key(location: str) -> tuple[tuple[str, str], str]:
         try:
             timestamp, original = split_wayback(location)
             return ("wayback", original), timestamp
-        except InputError:
+        except ValueError:
             pass
     return ("raw", location), ""
 
@@ -88,7 +86,7 @@ def selects(location: str, wanted: str, wayback_url: str = "") -> bool:
         target = f"{base}/{prefix}" if prefix else f"{base}/"
         try:
             _, original = split_wayback(location)
-        except InputError:
+        except ValueError:
             return False
         return _prefix_match(original, target)
     return False

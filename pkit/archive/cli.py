@@ -1,21 +1,22 @@
 """archive CLI: the thin shell over the pkit.archive SDK.
 
-    pkit archive add PATH...              # ingest: CAS, symlinks, records
+    pkit archive add PATH...              # ingest: CAS, symlinks, manifest
     pkit archive fix PATH                 # re-point links, re-assert perms
     pkit archive copy PATH REMOTE         # transfer missing, register
     pkit archive match REMOTE             # register known content, no transfer
     pkit archive verify PATH [REMOTE...]  # report local + remote integrity
     pkit archive find [PATH] [--location PREFIX] [--days N]
-                                          # list ids: a path's, or the database's
+                                          # list ids: a path's, or the manifest's
     pkit archive drop PATH                # delete local copy once a remote is proven
     pkit archive get PATH [REMOTE]        # restore a verified copy
-    pkit archive forget PATH              # delete records for dangling links
+    pkit archive forget PATH              # delete entries for dangling links
     pkit archive remove-location PATH LOCATION
-    pkit archive cleanup                  # delete old staged files
 
 Every PATH is a tree (worked per CAS link under it) or a single target: a
-file, a CAS path, or a 'sha256:<hex>' id. The database and CAS root come
-from config ([meta] db_path, [archive] wayback_url) and their env overrides.
+file, a CAS path, or a 'sha256:<hex>' id. The CAS root comes from the
+repo (<repo>/.git/pkit-archive) and the manifest from
+<repo>/.pkit/manifest.json, both discovered by walking up to .git; the
+[archive] wayback_url config and its env override drive capture links.
 """
 
 import argparse
@@ -23,16 +24,12 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from pkit import archive
-from pkit.archive.errors import ArchiveError, InputError, TransientError
 from pkit.lib.cli import (
     EXIT_ERROR,
     EXIT_OK,
-    EXIT_TEMPFAIL,
-    EXIT_USAGE,
     emit,
-    end_progress,
+    exit_code_for,
     fail,
-    progress_reporter,
     run_tool,
 )
 from pkit.version import get_version
@@ -41,14 +38,7 @@ __all__ = ["DESCRIPTION", "main"]
 
 DESCRIPTION = "Personal archive manager: content-addressed store, symlinks, location log."
 
-
-def _exit_code(exc: Exception) -> int:
-    """Map archive exceptions to stable CLI exit codes."""
-    if isinstance(exc, (InputError, OSError, ValueError)):
-        return EXIT_USAGE
-    if isinstance(exc, TransientError):
-        return EXIT_TEMPFAIL
-    return EXIT_ERROR
+_SORTS = ("id", "-id", "size", "-size")
 
 
 def _run(
@@ -61,8 +51,8 @@ def _run(
     """Call one archive SDK function, print its result, map failures."""
     try:
         result = func(**kwargs)
-    except (ArchiveError, OSError, ValueError) as exc:
-        return fail(str(exc), exit_code=_exit_code(exc))
+    except Exception as exc:  # noqa: BLE001 - one diagnostic, one exit code
+        return fail(str(exc), exit_code=exit_code_for(exc))
     emit(result, plain(result), json_output=json_output)
     return EXIT_OK
 
@@ -127,13 +117,13 @@ def _build_parser() -> argparse.ArgumentParser:
     find = sub.add_parser(
         "find",
         parents=[_json_parent()],
-        help="List file record ids: a path's, or the whole database, filtered.",
+        help="List record ids: a path's, or the whole manifest, filtered.",
     )
     find.add_argument(
         "path",
         nargs="?",
         default=None,
-        help="Tree, file, CAS path or 'sha256:<hex>' id (default: every file record).",
+        help="Tree, file, CAS path or 'sha256:<hex>' id (default: every record).",
     )
     find.add_argument(
         "--location",
@@ -148,8 +138,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     find.add_argument(
         "--sort",
-        default="-updated_at",
-        help="id, slug, name, size, sha256, created_at, updated_at; a '-' flips the order (default: -updated_at).",
+        default="id",
+        help="id, -id, size or -size (default: id).",
     )
     find.add_argument("--limit", type=int, default=None, help="Stop after this many records.")
     find.add_argument(
@@ -170,15 +160,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     get.add_argument("path", help="Tree, file, CAS path or 'sha256:<hex>' id.")
     get.add_argument("remote", nargs="?", default=None, help="Preferred remote (default: any).")
-    get.add_argument(
-        "--quiet",
-        action="store_true",
-        help="Suppress the download progress line (stderr).",
-    )
     get.set_defaults(func=_get)
 
     forget = sub.add_parser(
-        "forget", parents=[_json_parent()], help="Delete records for dangling links."
+        "forget", parents=[_json_parent()], help="Delete entries for dangling links."
     )
     forget.add_argument("path", help="Tree whose dangling links to forget.")
     forget.set_defaults(func=_forget)
@@ -189,23 +174,6 @@ def _build_parser() -> argparse.ArgumentParser:
     remove.add_argument("path", help="Tree, file, CAS path or 'sha256:<hex>' id.")
     remove.add_argument("location", help="Recorded location to drop.")
     remove.set_defaults(func=_remove_location)
-
-    cleanup = sub.add_parser(
-        "cleanup",
-        parents=[_json_parent()],
-        help="Delete staged files older than the safety window (default 35 days).",
-    )
-    cleanup.add_argument(
-        "--age",
-        default="35d",
-        help="rclone duration; only staged files older than this are deleted (default: 35d).",
-    )
-    cleanup.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Report what would be deleted, delete nothing.",
-    )
-    cleanup.set_defaults(func=_cleanup)
     return parser
 
 
@@ -217,8 +185,8 @@ def _add(args: argparse.Namespace) -> int:
             added += result.added
             relinked += result.relinked
             skipped += result.skipped
-    except (ArchiveError, OSError, ValueError) as exc:
-        return fail(str(exc), exit_code=_exit_code(exc))
+    except Exception as exc:  # noqa: BLE001 - one diagnostic, one exit code
+        return fail(str(exc), exit_code=exit_code_for(exc))
     summary = archive.AddResult(added, relinked, skipped)
     emit(
         summary,
@@ -281,8 +249,8 @@ def _plain_verify(results: tuple[archive.VerifyResult, ...]) -> str | None:
 def _verify(args: argparse.Namespace) -> int:
     try:
         results = archive.verify(args.path, args.remotes)
-    except (ArchiveError, OSError, ValueError) as exc:
-        return fail(str(exc), exit_code=_exit_code(exc))
+    except Exception as exc:  # noqa: BLE001 - one diagnostic, one exit code
+        return fail(str(exc), exit_code=exit_code_for(exc))
     emit(results, _plain_verify(results), json_output=args.json_output)
     return _verify_exit(results)
 
@@ -297,7 +265,7 @@ def _find(args: argparse.Namespace) -> int:
     return _run(
         archive.find,
         json_output=args.json_output,
-        plain=lambda records: "\n".join(record.id for record in records) or None,
+        plain=lambda records: "\n".join(record.record_id for record in records) or None,
         path=args.path,
         location=args.location,
         days=args.days,
@@ -322,12 +290,10 @@ def _drop(args: argparse.Namespace) -> int:
 
 
 def _get(args: argparse.Namespace) -> int:
-    progress = progress_reporter(args.quiet)
     try:
-        result = archive.get(args.path, args.remote, progress=progress)
-    except (ArchiveError, OSError, ValueError) as exc:
-        return fail(str(exc), exit_code=_exit_code(exc))
-    end_progress(progress)
+        result = archive.get(args.path, args.remote)
+    except Exception as exc:  # noqa: BLE001 - one diagnostic, one exit code
+        return fail(str(exc), exit_code=exit_code_for(exc))
     emit(result, "\n".join(item.path for item in result) or None, json_output=args.json_output)
     return EXIT_OK
 
@@ -349,25 +315,11 @@ def _remove_location(args: argparse.Namespace) -> int:
         location=args.location,
         plain=lambda results: (
             "\n".join(
-                f"{len(record.locations)} locations remain for {record.id}" for record in results
+                f"{len(record.locations)} locations remain for {record.record_id}"
+                for record in results
             )
             or None
         ),
-    )
-
-
-def _plain_cleanup(result: archive.CleanupResult) -> str:
-    verb = "would delete" if result.dry_run else "deleted"
-    return f"{result.eligible} staged files older than {result.age} on {result.remote.rstrip(':')} — {verb}"
-
-
-def _cleanup(args: argparse.Namespace) -> int:
-    return _run(
-        archive.cleanup,
-        json_output=args.json_output,
-        age=args.age,
-        dry_run=args.dry_run,
-        plain=_plain_cleanup,
     )
 
 

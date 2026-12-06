@@ -1,7 +1,7 @@
-"""Declarative import plans: one Plan per record model.
+"""Declarative import plans: one plan per record model.
 
-Adding a type means adding its classes, kind mapping, language rule, and
-Plan here — nothing else. QIDs and PIDs are Wikidata's own, so plans stay
+Adding a type means adding its class, kind mapping, language rule, and
+plan here — nothing else. QIDs and PIDs are Wikidata's own, so plans stay
 data.
 
 One QID -> kind table per plan is the single source of truth: `when`
@@ -10,10 +10,11 @@ plain strings by design — Person links are a Text-only feature (the
 author is the one relationship worth its own table).
 """
 
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
 
-from pkit.meta.models import Person, Software, Sound, Text, Video
-from pkit.meta.source import LinkRef, Plan, first
+from pkit.meta.models import Person, Record, Software, Sound, Text, Video
 from pkit.meta.wikidata.extract import (
     EntityView,
     claim,
@@ -42,10 +43,41 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True, kw_only=True)
-class WikidataPlan(Plan):
-    """A Plan plus the language rule that detects and renders its text."""
+def first(*extractors: Callable[[EntityView], Any]) -> Callable[[EntityView], Any]:
+    """Compose extractors: return the first truthy value, or ''."""
 
+    def _extract(view: EntityView) -> Any:
+        for extractor in extractors:
+            value = extractor(view)
+            if value:
+                return value
+        return ""
+
+    return _extract
+
+
+@dataclass(frozen=True)
+class LinkRef:
+    """Declarative reference from a link field to child remote item keys."""
+
+    extract: Callable[[EntityView], Sequence[str]]
+    model: type[Record] | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class WikidataPlan:
+    """One item shape: the model, when it applies, and how to extract it.
+
+    fields maps record field names to extractors; links maps link fields
+    to their child keys (and child model); key resolves the canonical
+    entity id; language drives detection and display-text policy.
+    """
+
+    model: type[Record]
+    when: Callable[[EntityView], bool]
+    fields: Mapping[str, Callable[[EntityView], Any]]
+    links: Mapping[str, LinkRef] = field(default_factory=dict)
+    key: Callable[[EntityView], str] | None = None
     language: LanguageRule
 
 

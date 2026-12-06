@@ -23,7 +23,22 @@ from typing import Any
 from pkit.lib import sql
 from pkit.lib.sqlite import Database
 from pkit.meta import config as meta_config
-from pkit.meta.models import RECORD_TYPES, Record, new_id, stored_models, type_name
+from pkit.meta.models import (
+    MODELS,
+    TYPE_BY_NAME,
+    UNIQUE_FIELDS,
+    Person,
+    Record,
+    Software,
+    Sound,
+    Text,
+    Video,
+    array_fields,
+    json_fields,
+    new_id,
+    scalar_fields,
+    stored_models,
+)
 from pkit.meta.serialize import from_dict, from_json
 
 __all__ = ["MetaDB"]
@@ -32,20 +47,20 @@ TIMESTAMP_COLUMNS = ("created_at", "updated_at")
 
 
 def _resolve_type(record_type: str | type[Record]) -> type[Record]:
-    """A type name or Record class to its registered class, validated."""
+    """A type name or Record class to its model, validated."""
     if isinstance(record_type, str):
-        if record_type not in RECORD_TYPES:
-            known = ", ".join(sorted(RECORD_TYPES)) or "(none)"
+        if record_type not in TYPE_BY_NAME:
+            known = ", ".join(sorted(TYPE_BY_NAME)) or "(none)"
             raise ValueError(f"unknown record type {record_type!r}; known types: {known}")
-        return RECORD_TYPES[record_type]
-    if not (isinstance(record_type, type) and issubclass(record_type, Record)):
+        return TYPE_BY_NAME[record_type]
+    if record_type not in MODELS:
         raise TypeError(f"not a Record class: {record_type!r}")
     return record_type
 
 
 def _sortable(cls: type[Record]) -> tuple[str, ...]:
     """Every column find() may sort by: id, slug, timestamps, scalar fields."""
-    return ("id", "slug", *TIMESTAMP_COLUMNS, *cls.scalar_fields)
+    return ("id", "slug", *TIMESTAMP_COLUMNS, *scalar_fields(cls))
 
 
 def _field_kind(cls: type[Record], name: str) -> str | None:
@@ -54,9 +69,9 @@ def _field_kind(cls: type[Record], name: str) -> str | None:
     id and slug are plain columns; dict JSON fields (extra) and unknown
     names are not queryable.
     """
-    if name in ("id", "slug") or name in cls.scalar_fields:
+    if name in ("id", "slug") or name in scalar_fields(cls):
         return "scalar"
-    if name in cls.array_fields:
+    if name in array_fields(cls):
         return "array"
     if name in {link.key for link in cls.links}:
         return "link"
@@ -97,7 +112,11 @@ def _items(value: Any) -> list[Any] | None:
 
 def _prepare(record: Record | Mapping[str, Any]) -> Record:
     """Coerce a mapping or Record and ensure non-empty id and slug."""
-    parsed = record if isinstance(record, Record) else from_dict(dict(record))
+    parsed = (
+        record
+        if isinstance(record, (Text, Video, Sound, Person, Software))
+        else from_dict(dict(record))
+    )
     if not parsed.id:
         parsed = replace(parsed, id=new_id())
     if not parsed.slug:
@@ -111,7 +130,7 @@ def _filters(cls: type[Record], where: Mapping[str, Any] | None) -> dict[str, li
         return {}
     for key in where:
         if _field_kind(cls, key) is None:
-            raise ValueError(f"not a queryable field on {type_name(cls)}: {key!r}")
+            raise ValueError(f"not a queryable field on {cls.type}: {key!r}")
     filters: dict[str, list[Any]] = {}
     for key, value in where.items():
         if value is None:
@@ -126,9 +145,9 @@ def _filters(cls: type[Record], where: Mapping[str, Any] | None) -> dict[str, li
 def _payload_sql(cls: type[Record]) -> str:
     """SQL expression returning one row as a JSON payload, links included."""
     table = sql.quote(cls.table)
-    parts = ["'id'", "id", "'type'", f"'{type_name(cls)}'", "'slug'", "slug"]
-    parts += [x for n in cls.scalar_fields for x in (f"'{n}'", sql.quote(n))]
-    parts += [x for n in cls.json_fields for x in (f"'{n}'", f"json({sql.quote(n)})")]
+    parts = ["'id'", "id", "'type'", f"'{cls.type}'", "'slug'", "slug"]
+    parts += [x for n in scalar_fields(cls) for x in (f"'{n}'", sql.quote(n))]
+    parts += [x for n in json_fields(cls) for x in (f"'{n}'", f"json({sql.quote(n)})")]
     for link in cls.links:
         sub = (
             f"SELECT json_group_array({sql.quote(link.child_column)}) FROM {sql.quote(link.table)} "
@@ -140,10 +159,10 @@ def _payload_sql(cls: type[Record]) -> str:
 
 def _values(record: Record, cls: type[Record]) -> list[Any]:
     values: list[Any] = [record.id, record.slug]
-    for name in cls.scalar_fields:
+    for name in scalar_fields(cls):
         v = getattr(record, name)
         values.append("" if v is None else v)
-    for name in cls.json_fields:
+    for name in json_fields(cls):
         v = getattr(record, name)
         if v is None:
             v = {} if name == "extra" else []
@@ -181,7 +200,7 @@ class MetaDB(Database):
         """
         record = _prepare(record)
         cls = type(record)
-        cols = ["id", "slug", *cls.scalar_fields, *cls.json_fields]
+        cols = ["id", "slug", *scalar_fields(cls), *json_fields(cls)]
         self.conn.execute(sql.upsert(cls.table, cols), _values(record, cls))
         for link in cls.links:
             self.conn.execute(
@@ -307,11 +326,28 @@ class MetaDB(Database):
                 )
         return found
 
+    def delete_absent(self, cls: type[Record], keep: Iterable[str]) -> int:
+        """Delete rows of one table whose id is not in keep, plus link rows.
+
+        The repo-sync counterpart of delete(): a whole repo directory load
+        names the survivors, everything else in the table goes. Link rows
+        ride along through delete() so orphans never linger.
+        """
+        keep_set = set(keep)
+        doomed = [
+            row["id"]
+            for row in self.conn.execute(f"SELECT id FROM {sql.quote(cls.table)}")
+            if row["id"] not in keep_set
+        ]
+        for record_id in doomed:
+            self.delete(record_id)
+        return len(doomed)
+
     def _duplicates(self, cls: type[Record], name: str) -> list[str]:
         """Values of one unique field carried by more than one row in cls."""
         table = sql.quote(cls.table)
         column = sql.quote(name)
-        if name in cls.array_fields:
+        if name in array_fields(cls):
             query = (
                 f"SELECT _u.value FROM {table}, json_each({table}.{column}) AS _u "
                 "WHERE _u.value <> '' "
@@ -330,7 +366,7 @@ class MetaDB(Database):
 
     def validate(self) -> list[str]:
         """Orphan links, duplicate ids across tables, and duplicate unique
-        fields per table (identifiers, sha256, ... from each model's unique)."""
+        fields per table (identifiers, ... from UNIQUE_FIELDS)."""
         issues: list[str] = []
         models = stored_models()
         for cls in models:
@@ -354,7 +390,7 @@ class MetaDB(Database):
                 else:
                     seen[rid] = cls.table
         for cls in models:
-            for name in cls.unique:
+            for name in UNIQUE_FIELDS:
                 if name != "id":
                     issues.extend(self._duplicates(cls, name))
         return issues

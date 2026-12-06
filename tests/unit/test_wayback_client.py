@@ -1,7 +1,10 @@
+from collections.abc import Generator
+from contextlib import contextmanager
 from urllib.parse import quote
 
 import pytest
 
+from pkit.lib.errors import TransientError
 from pkit.lib.http import HttpError
 from pkit.wayback.client import (
     BASE_URL,
@@ -9,12 +12,7 @@ from pkit.wayback.client import (
     DEFAULT_LOCK_FILE,
     ENV_ACCESS_KEY,
     ENV_SECRET_KEY,
-    AuthError,
     CdxCapture,
-    InputError,
-    JobFailedError,
-    JobTimeoutError,
-    RateLimitError,
     SaveOptions,
     SaveResult,
     WaybackClient,
@@ -24,8 +22,16 @@ from pkit.wayback.client import (
 )
 
 
-def make_client(http) -> WaybackClient:
-    return WaybackClient(api_key="k", api_secret="s", lock_file="", timeout=0.1, http=http)
+@contextmanager
+def make_client(http) -> Generator[WaybackClient]:
+    """WaybackClient holds nothing open; the wrapper keeps with-blocks tidy."""
+    yield WaybackClient(api_key="k", api_secret="s", lock_file="", timeout=0.1, http=http)
+
+
+@contextmanager
+def _wb(**kwargs) -> Generator[WaybackClient]:
+    """WaybackClient holds nothing open; the wrapper keeps with-blocks tidy."""
+    yield WaybackClient(**kwargs)
 
 
 def write_config(tmp_path, body, monkeypatch) -> None:
@@ -39,7 +45,7 @@ def test_init_uses_env_credentials(http_server, monkeypatch):
     monkeypatch.setenv(ENV_SECRET_KEY, "env-secret")
     http_server.route("GET", "/thing", json={"a": 1})
 
-    with WaybackClient(
+    with _wb(
         lock_file="", host="mirror.example", worker_proxy=f"{http_server.url}/?url="
     ) as client:
         client._request("GET", "/thing")
@@ -56,7 +62,7 @@ def test_credentials_fall_back_to_wayback_config(tmp_path, monkeypatch):
         tmp_path, '[wayback]\naccess_key = "file-key"\nsecret_key = "file-secret"\n', monkeypatch
     )
 
-    with WaybackClient(lock_file="") as client:
+    with _wb(lock_file="") as client:
         assert client.api_key == "file-key"
         assert client.api_secret == "file-secret"
 
@@ -66,7 +72,7 @@ def test_init_explicit_credentials_override_env(http_server, monkeypatch):
     monkeypatch.setenv(ENV_SECRET_KEY, "old-secret")
     http_server.route("GET", "/thing", json={"a": 1})
 
-    with WaybackClient(
+    with _wb(
         api_key="new-key",
         api_secret="new-secret",
         lock_file="",
@@ -83,7 +89,7 @@ def test_init_no_auth_header_when_credentials_missing(http_server, monkeypatch):
     monkeypatch.delenv(ENV_SECRET_KEY, raising=False)
     http_server.route("GET", "/thing", json={"a": 1})
 
-    with WaybackClient(lock_file="", worker_proxy=f"{http_server.url}/?url=") as client:
+    with _wb(lock_file="", worker_proxy=f"{http_server.url}/?url=") as client:
         client._request("GET", "/thing")
 
     sent = http_server.requests[-1]
@@ -94,7 +100,6 @@ def test_init_no_auth_header_when_credentials_missing(http_server, monkeypatch):
 def test_lock_file_none_uses_default(fake_http):
     client = WaybackClient(lock_file=None, http=fake_http)
     assert client.lock_file == DEFAULT_LOCK_FILE
-    client.close()
 
 
 def test_default_lock_file_honors_tmpdir(tmp_path, monkeypatch):
@@ -107,25 +112,23 @@ def test_default_endpoint_is_canonical(fake_http):
     client = WaybackClient(lock_file="", http=fake_http)
     assert client.host == DEFAULT_HOST
     assert client._endpoint("/save") == f"{BASE_URL}/save"
-    client.close()
 
 
 def test_endpoint_uses_the_configured_host(fake_http):
     client = WaybackClient(lock_file="", host="mirror.example", http=fake_http)
     assert client._endpoint("/save") == "https://mirror.example/save"
-    client.close()
 
 
 def test_owned_http_defaults_to_canonical_host():
-    """The default is the canonical host and no transport of its own."""
-    with WaybackClient(lock_file="") as client:
+    """The default is the canonical host and no worker proxy of its own."""
+    with _wb(lock_file="") as client:
         assert client.host == DEFAULT_HOST
-        assert client.worker_proxy is None
+        assert client.worker_proxy == ""
         assert client._http.worker_proxy == ""
 
 
 def test_owned_http_passes_explicit_worker_proxy():
-    with WaybackClient(
+    with _wb(
         lock_file="", host="mirror.example", worker_proxy="https://worker.example/?url="
     ) as client:
         assert client.worker_proxy == "https://worker.example/?url="
@@ -136,7 +139,7 @@ def test_request_routes_mirror_through_worker_proxy(http_server):
     """The worker proxy wraps the mirror endpoint, not the canonical one."""
     http_server.route("GET", "/save/status/user", json={"available": 1})
 
-    with WaybackClient(
+    with _wb(
         lock_file="",
         host="mirror.example",
         worker_proxy=f"{http_server.url}/?url=",
@@ -152,7 +155,7 @@ def test_request_routes_mirror_through_worker_proxy(http_server):
 
 def test_worker_proxy_from_env(monkeypatch):
     monkeypatch.setenv("PKIT_WAYBACK_WORKER_PROXY", "https://env-worker.example/?url=")
-    with WaybackClient(lock_file="") as client:
+    with _wb(lock_file="") as client:
         assert client.worker_proxy == "https://env-worker.example/?url="
         assert client._http.worker_proxy == "https://env-worker.example/?url="
 
@@ -164,7 +167,7 @@ def test_worker_proxy_from_toml(tmp_path, monkeypatch):
         monkeypatch,
     )
 
-    with WaybackClient(lock_file="") as client:
+    with _wb(lock_file="") as client:
         assert client.host == "toml-mirror.example"
         assert client.worker_proxy == "https://worker.example/?url="
         assert client._http.worker_proxy == "https://worker.example/?url="
@@ -173,15 +176,16 @@ def test_worker_proxy_from_toml(tmp_path, monkeypatch):
 def test_worker_proxy_none_inherits_http_config(tmp_path, monkeypatch):
     write_config(tmp_path, '[http]\nworker_proxy = "https://global.example/?url="\n', monkeypatch)
 
-    with WaybackClient(lock_file="") as client:
-        assert client.worker_proxy is None
+    with _wb(lock_file="") as client:
+        # unset [wayback] worker_proxy inherits the global [http] value
+        assert client.worker_proxy == "https://global.example/?url="
         assert client._http.worker_proxy == "https://global.example/?url="
 
 
 def test_explicit_empty_worker_proxy_opts_out(tmp_path, monkeypatch):
     write_config(tmp_path, '[http]\nworker_proxy = "https://global.example/?url="\n', monkeypatch)
 
-    with WaybackClient(lock_file="", worker_proxy="") as client:
+    with _wb(lock_file="", worker_proxy="") as client:
         assert client.worker_proxy == ""
         assert client._http.worker_proxy == ""
 
@@ -189,27 +193,27 @@ def test_explicit_empty_worker_proxy_opts_out(tmp_path, monkeypatch):
 def test_explicit_worker_proxy_overrides_config(tmp_path, monkeypatch):
     write_config(tmp_path, '[wayback]\nworker_proxy = "https://toml.example/?url="\n', monkeypatch)
 
-    with WaybackClient(lock_file="", worker_proxy="https://caller.example/?url=") as client:
+    with _wb(lock_file="", worker_proxy="https://caller.example/?url=") as client:
         assert client.worker_proxy == "https://caller.example/?url="
         assert client._http.worker_proxy == "https://caller.example/?url="
 
 
 def test_host_param_overrides_mirror():
-    with WaybackClient(lock_file="", host="mirror.example") as client:
+    with _wb(lock_file="", host="mirror.example") as client:
         assert client.host == "mirror.example"
         assert client._endpoint("/save") == "https://mirror.example/save"
 
 
 @pytest.mark.parametrize("disabled", ["web.archive.org", "", "WEB.ARCHIVE.ORG"])
 def test_host_param_normalizes_canonical_and_empty(disabled):
-    with WaybackClient(lock_file="", host=disabled) as client:
+    with _wb(lock_file="", host=disabled) as client:
         assert client.host == DEFAULT_HOST
         assert client._endpoint("/save") == f"{BASE_URL}/save"
 
 
 def test_host_from_env(monkeypatch):
     monkeypatch.setenv("PKIT_WAYBACK_HOST", "env-mirror.example")
-    with WaybackClient(lock_file="") as client:
+    with _wb(lock_file="") as client:
         assert client.host == "env-mirror.example"
         assert client._endpoint("/save") == "https://env-mirror.example/save"
 
@@ -217,28 +221,10 @@ def test_host_from_env(monkeypatch):
 def test_host_from_toml(tmp_path, monkeypatch):
     write_config(tmp_path, '[wayback]\nhost = "toml-mirror.example"\n', monkeypatch)
 
-    with WaybackClient(lock_file="") as client:
+    with _wb(lock_file="") as client:
         assert client.host == "toml-mirror.example"
-        assert client.worker_proxy is None
+        assert client.worker_proxy == ""
         assert client._endpoint("/save") == "https://toml-mirror.example/save"
-
-
-def test_close_closes_owned_http(monkeypatch):
-    called = []
-    with WaybackClient(lock_file="") as client:
-        monkeypatch.setattr(client._http, "close", lambda: called.append(True))
-        client.close()
-    # the explicit close, then the context exit's — the same one close()
-    assert called == [True, True]
-
-
-def test_close_keeps_injected_http(fake_http, monkeypatch):
-    """An injected transport belongs to the caller; the client must not close it."""
-    called = []
-    monkeypatch.setattr(fake_http, "close", lambda: called.append(True))
-    client = make_client(fake_http)
-    client.close()
-    assert called == []
 
 
 def test_request_returns_json_dict(fake_http):
@@ -261,17 +247,18 @@ def test_request_returns_raw_text_when_not_json(fake_http):
 
 def test_request_maps_transport_error(fake_http):
     fake_http.on(f"{BASE_URL}/thing", error=HttpError("connection reset"))
-    with make_client(fake_http) as client, pytest.raises(WaybackError, match="connection reset"):
+    with make_client(fake_http) as client, pytest.raises(TransientError, match="connection reset"):
         client._request("GET", "/thing")
 
 
 @pytest.mark.parametrize(
     ("status_code", "expected_exception"),
     [
-        (401, AuthError),
-        (403, AuthError),
-        (429, RateLimitError),
-        (500, WaybackError),
+        (401, ValueError),
+        (403, ValueError),
+        (429, TransientError),
+        (500, TransientError),
+        (404, WaybackError),
     ],
 )
 def test_request_http_status_exceptions(fake_http, status_code, expected_exception):
@@ -290,7 +277,6 @@ def test_locked_creates_file(tmp_path, fake_http):
     client = WaybackClient(lock_file=str(lock), http=fake_http)
     with client._locked():
         assert lock.exists()
-    client.close()
 
 
 @pytest.mark.parametrize(
@@ -323,7 +309,7 @@ def test_wait_for_availability_polls_until_available(client, monkeypatch, replie
 
 def test_wait_for_availability_ignores_availability_errors(client, monkeypatch):
     def fake_request(method, path, **kwargs):
-        raise AuthError("HTTP 401: Unauthorized")
+        raise ValueError("HTTP 401: Unauthorized")
 
     monkeypatch.setattr(client, "_request", fake_request)
 
@@ -343,7 +329,7 @@ def test_wait_for_availability_timeout(client, monkeypatch):
         lambda seconds: sleeps.append(seconds),
     )
 
-    with pytest.raises(JobTimeoutError):
+    with pytest.raises(TransientError):
         client._wait_for_availability()
 
     assert sleeps == []
@@ -417,7 +403,7 @@ def test_poll_save_job_success_without_timestamp(client, monkeypatch):
         lambda method, path: {"status": "success", "timestamp": ""},
     )
 
-    with pytest.raises(JobFailedError, match="without timestamp"):
+    with pytest.raises(WaybackError, match="without timestamp"):
         client._poll_save_job("http://example.com", "job1")
 
 
@@ -459,7 +445,7 @@ def test_poll_save_job_pending_then_success(client, monkeypatch):
 def test_poll_save_job_failure(client, monkeypatch, payload, match):
     monkeypatch.setattr(client, "_request", lambda method, path: payload)
 
-    with pytest.raises(JobFailedError, match=match):
+    with pytest.raises(WaybackError, match=match):
         client._poll_save_job("http://x", "job1")
 
 
@@ -470,12 +456,12 @@ def test_poll_save_job_timeout(client, monkeypatch):
         lambda: next(values),
     )
 
-    with pytest.raises(JobTimeoutError):
+    with pytest.raises(TransientError):
         client._poll_save_job("http://x", "job1")
 
 
 def test_save_url_requires_url(client):
-    with pytest.raises(InputError):
+    with pytest.raises(ValueError):
         client.save_url("")
 
 
@@ -515,11 +501,9 @@ def test_save_url_full_flow_over_http(fake_http, disable_sleep):
 @pytest.mark.parametrize(
     "exc_class",
     [
-        RateLimitError,
-        JobTimeoutError,
-        JobFailedError,
+        TransientError,
         WaybackError,
-        AuthError,
+        ValueError,
     ],
 )
 def test_save_url_propagates_sdk_exceptions(client, monkeypatch, exc_class):
@@ -560,7 +544,7 @@ def test_cdx_empty_body_is_empty_list(fake_http):
 
 
 def test_cdx_requires_url(fake_http):
-    with make_client(fake_http) as client, pytest.raises(InputError):
+    with make_client(fake_http) as client, pytest.raises(ValueError):
         client.cdx("")
 
 

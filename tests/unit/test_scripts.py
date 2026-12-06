@@ -1,8 +1,9 @@
 """Smoke tests for the scripts/ helpers.
 
 Cover shell syntax, argument validation, clean fallbacks when optional
-binaries (age, zip) are missing, and archive-pack's contract. The general
-batch engine lives in the system repo's bin module now.
+binaries (age, zip) are missing, archive-pack's contract, batch-run's
+batch plumbing (through a minimal GNU parallel stand-in, or the real
+binary when installed), and meta-gui's datasette launch.
 Interactive flows: see docs/scripts.org.
 """
 
@@ -11,6 +12,7 @@ import random
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -19,7 +21,7 @@ from pkit.lib import shell
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 BASH = shutil.which("bash") or "/bin/bash"
-ALL_SCRIPTS = ("archive-pack",)
+ALL_SCRIPTS = ("archive-pack", "batch-run")
 needs_zip = pytest.mark.skipif(
     shutil.which("zip") is None or shutil.which("unzip") is None,
     reason="zip / unzip not installed",
@@ -43,6 +45,23 @@ for arg in "$@"; do
 done
 printf 'stub-ciphertext\\n' > "$out"
 """
+
+
+def run_python_script(script, *args, path=None, cwd=None, env=None):
+    """Spawn one python script under test (meta-gui is python, not bash)."""
+    run_env = dict(os.environ)
+    if path is not None:
+        run_env["PATH"] = path
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / script), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=run_env,
+        cwd=None if cwd is None else str(cwd),
+    )
 
 
 def run_script(script, *args, path=None, cwd=None, env=None):
@@ -157,6 +176,13 @@ def restore(data: bytes, dest: Path, identity: Path | None = None) -> list[str]:
 def test_script_is_executable_and_syntax_valid(script):
     assert SCRIPTS.joinpath(script).stat().st_mode & 0o111
     shell.run([BASH, "-n", str(SCRIPTS / script)])  # a syntax error raises
+
+
+def test_meta_gui_is_executable_and_python_syntax_valid():
+    """meta-gui is python, not bash: compile it instead of bash -n."""
+    gui = SCRIPTS / "meta-gui"
+    assert gui.stat().st_mode & 0o111
+    compile(gui.read_text(encoding="utf-8"), str(gui), "exec")  # a syntax error raises
 
 
 class TestArchivePackArguments:
@@ -589,3 +615,362 @@ class TestArchivePackEncryption:
             "book/words.txt",
         ]
         assert (dest / "book" / "random.bin").read_bytes() == (source / "random.bin").read_bytes()
+
+
+# --- batch-run: the batch engine's plumbing ------------------------------------
+#
+# GNU parallel itself is a system dependency, not a pkit one: when it is
+# installed the tests run against it, otherwise a minimal stand-in with the
+# semantics batch-run relies on (joblog TSV rows, --resume-failed skipping,
+# per-item exit codes) exercises the script's own plumbing end to end.
+
+PARALLEL_STUB = r"""#!/usr/bin/env bash
+# Minimal GNU parallel stand-in: joblog TSV rows, resume-failed skipping.
+set -u
+log="" resume=0 argfile="" jobs="" delay=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --will-cite|--tag) shift ;;
+    --jobs) jobs=$2; shift 2 ;;
+    --delay) delay=$2; shift 2 ;;
+    --joblog) log=$2; shift 2 ;;
+    --resume-failed) resume=1; shift ;;
+    --arg-file) argfile=$2; shift 2 ;;
+    -0) shift ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+printf '%s\n' "$0 $*" >> "${PARALLEL_ARGS_LOG:-/dev/null}"
+cmd="$*"
+[ -n "$log" ] || exit 255
+declare -A done_cmd=()
+if [ "$resume" -eq 1 ] && [ -f "$log" ]; then
+  while IFS=$'\t' read -r seq host start runtime send recv exitv sig command; do
+    [ "$exitv" = 0 ] && done_cmd["$command"]=1
+  done < "$log"
+fi
+mapfile -t items < "$argfile"
+seq_num=1
+if [ -f "$log" ]; then seq_num=$(( $(wc -l < "$log") + 1 )); fi
+fail=0
+for item in "${items[@]}"; do
+  [ -z "$item" ] && continue
+  rendered=${cmd//\{\}/$item}
+  [ -n "${done_cmd[$rendered]-}" ] && continue
+  bash -c "$rendered" >/dev/null 2>&1
+  rc=$?
+  [ $rc -ne 0 ] && fail=$((fail + 1))
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$seq_num" ":" "0" "0" "0" "0" "$rc" "0" "$rendered" >> "$log"
+  seq_num=$((seq_num + 1))
+done
+[ $fail -gt 0 ] && exit 1
+exit 0
+"""
+
+needs_parallel = pytest.mark.skipif(
+    shutil.which("parallel") is None, reason="GNU parallel not installed (stub covers the plumbing)"
+)
+
+
+@pytest.fixture
+def parallel_env(tmp_path: Path):
+    """A PATH exposing either the real GNU parallel or the stub, plus a dir."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    if shutil.which("parallel") is None:
+        stub = bin_dir / "parallel"
+        stub.write_text(PARALLEL_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+    return bin_dir
+
+
+def run_batch(args, *, input: str = "", prepend_path=None, cwd=None, env=None):
+    """Run batch-run, optionally with a stub directory first on PATH."""
+    run_env = dict(os.environ)
+    if prepend_path is not None:
+        run_env["PATH"] = f"{prepend_path}{os.pathsep}{run_env['PATH']}"
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        [BASH, str(SCRIPTS / "batch-run"), *args],
+        input=input,
+        capture_output=True,
+        text=True,
+        env=run_env,
+        cwd=None if cwd is None else str(cwd),
+        timeout=120,
+        check=False,
+    )
+
+
+def log_rows(path: Path) -> list[list[str]]:
+    return [line.split("\t") for line in path.read_text().splitlines() if line.strip()]
+
+
+class TestBatchRunArguments:
+    def test_help_documents_the_contract(self):
+        result = run_batch(["--help"])
+        assert result.returncode == 0
+        for text in ("--log FILE", "--shard N[/M]", "--fresh", "replacement", "{}"):
+            assert text in result.stdout, text
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["--jobs", "0", "--", "true"],
+            ["--jobs", "abc", "--", "true"],
+            ["--delay", "-1", "--", "true"],
+            ["--delay", "fast", "--", "true"],
+        ],
+    )
+    def test_invalid_jobs_and_delay(self, parallel_env, args):
+        result = run_batch(args, prepend_path=parallel_env)
+        assert result.returncode == 2
+        assert result.stderr.startswith("batch-run:")
+
+    def test_no_command_is_usage(self):
+        result = run_batch(["--"], input="item\n")
+        assert result.returncode == 2
+        assert "no command given" in result.stderr
+
+    def test_unknown_option(self):
+        result = run_batch(["--bogus", "--", "true"], input="item\n")
+        assert result.returncode == 2
+        assert "unknown option" in result.stderr
+
+    def test_positional_before_separator(self):
+        result = run_batch(["loose", "--", "true"], input="item\n")
+        assert result.returncode == 2
+        assert "options first" in result.stderr
+
+    @pytest.mark.parametrize("option", ["--log", "--jobs", "--delay", "--shard"])
+    def test_option_without_value(self, parallel_env, option):
+        result = run_batch([option], input="item\n")
+        assert result.returncode == 2
+        assert "needs a value" in result.stderr
+
+    @pytest.mark.parametrize("shard", ["0/2", "3/2", "a/2", "0"])
+    def test_invalid_shards(self, shard, parallel_env):
+        result = run_batch(
+            ["--shard", shard, "--", "true"], input="item\n", prepend_path=parallel_env
+        )
+        assert result.returncode == 2
+        assert "invalid shard" in result.stderr
+
+    def test_missing_parallel_fails_cleanly(self, tmp_path):
+        """An empty PATH has no parallel (and no coreutils either — the die
+        fires before anything else is needed)."""
+        result = run_batch(
+            ["--log", str(tmp_path / "l.tsv"), "--", "true"],
+            input="i\n",
+            prepend_path=tmp_path,
+            env={"PATH": str(tmp_path)},
+        )
+
+        assert result.returncode == 2
+        assert "missing required tool: GNU parallel" in result.stderr
+
+
+class TestBatchRunBatches:
+    def test_first_run_runs_every_item_and_writes_the_log(self, tmp_path, parallel_env):
+        log = tmp_path / "run.tsv"
+
+        result = run_batch(
+            ["--log", str(log), "--", "echo", "ok-{}"],
+            input="a\nb\n",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "2 items: 2 ok, 0 failed, 0 skipped" in result.stderr
+        rows = log_rows(log)
+        assert [row[6] for row in rows] == ["0", "0"]  # Exitval column
+        assert sorted(row[8] for row in rows) == ["echo ok-a", "echo ok-b"]
+
+    def test_rerun_skips_finished_jobs_and_resumes_failed(self, tmp_path, parallel_env):
+        """Rerunning the same command retries the failed items only — the
+        succeeded ones never run twice."""
+        log = tmp_path / "run.tsv"
+        (tmp_path / "hit").write_text("ok", encoding="utf-8")  # present from the start
+
+        first = run_batch(
+            ["--log", str(log), "--", "test", "-f", "{}"],
+            input="hit\nmiss\n",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+        assert first.returncode == 1
+        assert "2 items: 1 ok, 1 failed" in first.stderr
+        assert "failed jobs (rerun the same command to retry)" in first.stderr
+        assert "test -f miss" in first.stderr  # the failed item is named
+
+        (tmp_path / "miss").write_text("fixed", encoding="utf-8")  # the retry's fix
+
+        second = run_batch(
+            ["--log", str(log), "--", "test", "-f", "{}"],
+            input="hit\nmiss\n",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+
+        assert second.returncode == 0
+        assert "2 items: 1 ok, 0 failed, 1 skipped (already done)" in second.stderr
+        # resume-failed: the succeeded job never runs twice; the failed one did
+        assert sum(1 for row in log_rows(log) if row[8] == "test -f hit") == 1
+        assert sum(1 for row in log_rows(log) if row[8] == "test -f miss") == 2
+
+    def test_default_log_is_derived_from_the_command(self, tmp_path, parallel_env):
+        result = run_batch(
+            ["--", "echo", "x-{}"],
+            input="a\n",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "no --log given; using logs/" in result.stderr
+        logs = list((tmp_path / "logs").glob("batch-*.tsv"))
+        assert len(logs) == 1  # same command, same log
+        again = run_batch(
+            ["--", "echo", "x-{}"], input="a\n", prepend_path=parallel_env, cwd=tmp_path
+        )
+        assert again.returncode == 0
+        assert list((tmp_path / "logs").glob("batch-*.tsv")) == logs
+
+    def test_fresh_discards_the_existing_log(self, tmp_path, parallel_env):
+        log = tmp_path / "run.tsv"
+        run_batch(
+            ["--log", str(log), "--", "true"], input="a\n", prepend_path=parallel_env, cwd=tmp_path
+        )
+        assert len(log_rows(log)) == 1
+
+        result = run_batch(
+            ["--log", str(log), "--fresh", "--", "true"],
+            input="a\nb\n",
+            prepend_path=parallel_env,
+            cwd=tmp_path,
+        )
+
+        assert result.returncode == 0, result.stderr
+        assert "2 items: 2 ok, 0 failed, 0 skipped" in result.stderr
+        assert len(log_rows(log)) == 2  # started over
+
+    def test_shards_cover_the_stream_exactly_once(self, tmp_path, parallel_env):
+        items = "\n".join(f"item-{n}" for n in range(8)) + "\n"
+        results = []
+        for shard in ("1/2", "2/2"):
+            results.append(
+                run_batch(
+                    ["--shard", shard, "--log", str(tmp_path / "shared.tsv"), "--", "echo", "{}"],
+                    input=items,
+                    prepend_path=parallel_env,
+                    cwd=tmp_path,
+                )
+            )
+        assert all(result.returncode == 0 for result in results), [r.stderr for r in results]
+        # the two shards share one log and cover the stream exactly once:
+        # every item rendered once, none twice, none dropped
+        commands = [row[8] for row in log_rows(tmp_path / "shared.tsv")]
+        assert sorted(commands) == sorted(f"echo item-{n}" for n in range(8))
+
+    def test_parallel_itself_failing_is_reported(self, tmp_path):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        broken = bin_dir / "parallel"
+        broken.write_text("#!/usr/bin/env bash\nexit 255\n", encoding="utf-8")
+        broken.chmod(0o755)
+
+        result = run_batch(
+            ["--log", str(tmp_path / "l.tsv"), "--", "true"],
+            input="a\n",
+            prepend_path=bin_dir,
+            cwd=tmp_path,
+        )
+
+        assert result.returncode == 2
+        assert "GNU parallel itself failed" in result.stderr
+
+
+# --- meta-gui: the datasette PATH launcher -------------------------------------
+
+
+class TestMetaGui:
+    def test_missing_datasette_is_a_usage_error(self, tmp_path):
+        db = tmp_path / "records.db"
+        result = run_python_script("meta-gui", str(db), path=str(tmp_path), cwd=tmp_path)
+
+        assert result.returncode == 2
+        assert "datasette is not installed or not on PATH" in result.stderr
+
+    def test_migrations_run_before_serving(self, tmp_path):
+        """The stub datasette records its argv; the db must already be migrated."""
+        db = tmp_path / "records.db"
+        log = tmp_path / "datasette-args.txt"
+        stub_tool(tmp_path, "datasette", f'printf "%s\\n" "$@" > "{log}"\nexit 0\n')
+
+        result = run_python_script(
+            "meta-gui",
+            str(db),
+            "--host",
+            "127.0.0.2",
+            "--port",
+            "9001",
+            path=str(tmp_path / "bin"),
+            cwd=tmp_path,
+        )
+
+        assert result.returncode == 0, result.stderr
+        argv = log.read_text().splitlines()
+        assert argv[:2] == ["serve", str(db)]
+        for action in ("insert-row", "update-row", "delete-row", "execute-write-sql"):
+            assert f"permissions.{action}.unauthenticated" in argv
+            assert "true" in argv
+        assert "--host" in argv and "127.0.0.2" in argv
+        assert "--port" in argv and "9001" in argv
+        # the database exists and carries the current schema
+        import sqlite3
+
+        with sqlite3.connect(db) as conn:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        assert {"persons", "texts"} <= tables
+
+    def test_plugins_dir_is_forwarded(self, tmp_path):
+        db = tmp_path / "records.db"
+        plugins = tmp_path / "plugins"
+        plugins.mkdir()
+        log = tmp_path / "datasette-args.txt"
+        stub_tool(tmp_path, "datasette", f'printf "%s\\n" "$@" > "{log}"\nexit 0\n')
+
+        result = run_python_script(
+            "meta-gui",
+            str(db),
+            "--plugins-dir",
+            str(plugins),
+            path=str(tmp_path / "bin"),
+            cwd=tmp_path,
+        )
+
+        assert result.returncode == 0, result.stderr
+        argv = log.read_text().splitlines()
+        assert argv[argv.index("--plugins-dir") + 1] == str(plugins)
+
+    def test_unreachable_db_is_a_usage_error(self, tmp_path):
+        blocker = tmp_path / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        stub_tool(tmp_path, "datasette", "exit 0\n")
+
+        result = run_python_script(
+            "meta-gui", str(blocker / "records.db"), path=str(tmp_path), cwd=tmp_path
+        )
+
+        assert result.returncode == 2
+        assert "meta-gui:" in result.stderr
+
+    def test_help_documents_the_flags(self):
+        result = run_python_script("meta-gui", "--help")
+        assert result.returncode == 0
+        for text in ("db_path", "--host", "--port", "--plugins-dir"):
+            assert text in result.stdout, text

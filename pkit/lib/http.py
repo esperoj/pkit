@@ -1,9 +1,10 @@
 """One HTTP transport, one timeout, one error type.
 
-Callers map HttpError onto their own taxonomy; this module stays generic.
-The one URL rewrite here is the worker proxy: every caller (wayback,
-archive, meta imports) shares that transport, while tool-specific host
-handling stays in the tool (see pkit.wayback.client).
+Callers map HttpError onto their own behavior through the shared helpers
+(http_is_transient, http_is_auth); this module stays generic. The one URL
+rewrite here is the worker proxy: every caller (wayback, archive, meta
+imports) shares that transport, while tool-specific host handling stays in
+the tool (see pkit.wayback.client).
 
 The transport is the standard library (urllib.request): pkit has zero
 runtime dependencies. Two simplifications follow from that choice: bodies
@@ -12,7 +13,8 @@ decompression layer to own), and connections are not pooled (request
 volume makes reuse irrelevant). Redirects are always followed by the loop
 in request(), rewritten or not, so one code path replays 301/302/303 as
 GET, keeps method and body on 307/308, and applies one Authorization
-policy on every hop.
+policy on every hop. Each request owns its connection, released with its
+response body — there is nothing to close on the client itself.
 
 worker_proxy defaults to the [http] config section: worker_proxy /
 PKIT_HTTP_WORKER_PROXY. None inherits that global value; a non-empty
@@ -20,41 +22,42 @@ string overrides it; "" explicitly disables it for that client. Its value
 is the full prefix up to and including the query assignment
 ("https://worker.example/?url="); the URL follows percent-encoded.
 
-Downloads pick their engine through downloader: "auto" (the default)
-uses aria2c when it is installed and falls back to this client; "http"
-or "aria2c" pin one. The default comes from [http] downloader /
-PKIT_HTTP_DOWNLOADER. The aria2c path resolves the URL through the same
-worker proxy, passes this client's headers and user agent, and reports
-Progress samples from aria2c's own summary lines; the http path streams
-and computes them itself. A failure from either engine is one HttpError.
+Downloads are this client's own streaming loop with stdlib Range resume:
+resume=True continues an existing partial dest from its byte offset
+(206 appended after a verified Content-Range, 200 restarting from zero,
+416 treated as "already complete" for the caller's hash check), and
+progress draws one compact carriage-returned line on a TTY stderr,
+throttled, when progress is True or None with a TTY attached.
 """
 
 import email.message
 import http.client
 import json
+import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, OpenerDirector, Request, build_opener
 
-from pkit.lib import CHUNK_SIZE, Closeable, Progress, aria2c, config, shell
+from pkit.lib import CHUNK_SIZE, config
+from pkit.lib.errors import PkitError
 from pkit.version import get_version
 
-__all__ = ["Downloader", "HttpClient", "HttpError", "Response"]
+__all__ = ["HttpClient", "HttpError", "Response", "http_is_auth", "http_is_transient"]
 
 MAX_REDIRECTS = 10
 _REDIRECT_STATUSES = frozenset((301, 302, 303, 307, 308))
-Downloader = str  # "http" | "aria2c" | "auto" — kept loose, validated at use
 # Characters quote() may leave alone: the RFC 3986 reserved set plus "%"
 # (so existing escapes are never doubled). Everything non-ASCII — and the
 # few ASCII characters that are genuinely illegal in a URL — gets escaped.
 _WIRE_SAFE = "!#$%&'()*+,/:;=?@[%]"
+_PROGRESS_INTERVAL = 0.25  # seconds between inline progress lines
 
 
-class HttpError(Exception):
+class HttpError(PkitError):
     """HTTP failure. status_code is None when no response arrived.
 
     body carries the response text so callers can surface a useful
@@ -67,9 +70,24 @@ class HttpError(Exception):
         self.body = body
 
 
+def http_is_transient(exc: HttpError) -> bool:
+    """True when retrying later is expected to work: no response, 429, or 5xx."""
+    return exc.status_code is None or exc.status_code == 429 or exc.status_code >= 500
+
+
+def http_is_auth(exc: HttpError) -> bool:
+    """True when the failure is an authentication/authorization one (401/403)."""
+    return exc.status_code in (401, 403)
+
+
 def _http_config() -> dict[str, str]:
-    """Load the [http] section: the global worker proxy and downloader."""
-    return config.resolve(config.load(), "http", {"worker_proxy": "", "downloader": "auto"})
+    """Load the [http] section: the global worker proxy."""
+    return config.resolve(config.load(), "http", {"worker_proxy": ""})
+
+
+def global_worker_proxy() -> str:
+    """The resolved global [http] worker proxy (PKIT_HTTP_WORKER_PROXY > config > "")."""
+    return _http_config()["worker_proxy"]
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -160,13 +178,30 @@ def _encode_url(url: str) -> str:
     return urlunsplit((parts.scheme, netloc, path, query, parts.fragment))
 
 
-class HttpClient(Closeable):
-    """Closeable stdlib transport with a default timeout and typed errors.
+def _size(value: float) -> str:
+    """Bytes in the KiB/MiB family: "512B", "1.5KiB", "20MiB"."""
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024:
+            return f"{value:.1f}".rstrip("0").rstrip(".") + unit
+        value /= 1024
+    return f"{value:.1f}".rstrip("0").rstrip(".") + "TiB"
+
+
+def _progress_line(received: int, total: int | None, rate: float) -> str:
+    """One compact inline progress line: "12.3MiB/20MiB 61% 2.5MiB/s"."""
+    total_text = _size(total) if total is not None else "?"
+    percent = f"{100 * received / total:.0f}%" if total else "?"
+    return f"{_size(received)}/{total_text} {percent} {_size(rate)}/s"
+
+
+class HttpClient:
+    """The stdlib transport with a default timeout and typed errors.
 
     resolve_url rewrites every outgoing URL through the worker proxy:
     the whole URL percent-encoded after the configured prefix. Redirects
     are always followed manually so each hop is rewritten and one auth
-    policy applies everywhere.
+    policy applies everywhere. State is configuration, not resources:
+    each request owns its connection, so there is no close().
     """
 
     def __init__(
@@ -175,24 +210,14 @@ class HttpClient(Closeable):
         timeout: float | None = 120.0,
         headers: dict[str, str] | None = None,
         worker_proxy: str | None = None,
-        downloader: Downloader | None = None,
     ) -> None:
-        cfg = _http_config()
-        if worker_proxy is None:
-            worker_proxy = cfg["worker_proxy"]
-        if downloader is None:
-            downloader = cfg["downloader"]
         self.timeout = timeout
-        self.worker_proxy = worker_proxy
-        self.downloader = downloader
+        self.worker_proxy = config.resolve_worker_proxy(worker_proxy, None, global_worker_proxy())
         self._headers: dict[str, str] = {"User-Agent": f"pkit/{get_version()}"}
         if headers:
             self._headers.update(headers)
         # Default handlers (env proxies, verified TLS) plus no-redirect.
         self._opener: OpenerDirector = build_opener(_NoRedirect())
-
-    def close(self) -> None:
-        """No-op: each request owns its connection, released with its body."""
 
     def resolve_url(self, url: str) -> str:
         """Wrap one URL in the worker proxy, or return it unchanged.
@@ -301,74 +326,125 @@ class HttpClient(Closeable):
         url: str,
         dest: str | Path,
         *,
-        downloader: Downloader | None = None,
-        progress: Callable[[Progress], None] | None = None,
+        resume: bool = False,
+        progress: bool | None = None,
     ) -> Path:
-        """Stream or fetch a URL to a file. The caller owns the destination.
+        """Stream a URL to a file, optionally resuming, with inline TTY progress.
 
-        downloader picks the engine (http, aria2c, or auto — aria2c when
-        installed, this client otherwise); None means the client default,
-        which comes from the [http] downloader config / PKIT_HTTP_DOWNLOADER.
-        progress, when given, receives Progress samples from either engine.
-        The http path removes a half-written dest on failure; the aria2c path
-        leaves it (with its .aria2 control file) for a resuming retry.
+        The caller owns the destination. resume=True continues an existing
+        partial dest from its byte offset: the Range request is verified
+        against Content-Range before appending (206), a server that ignored
+        the Range restarts from zero (200), and 416 means the dest is
+        already complete — returned as-is for the caller's hash check. On a
+        mid-stream failure a resume keeps the partial dest on disk for the
+        next retry; without resume the half-written dest is removed.
+
+        progress draws one compact carriage-returned line on stderr —
+        "12.3MiB/20MiB 61% 2.5MiB/s" — when True (or None with a TTY),
+        throttled to one line every 0.25s and closed with a newline; a
+        non-TTY stderr (pipes, logs, batch runs) stays silent.
         """
-        mode = self.downloader if downloader is None else downloader
-        if mode not in ("http", "aria2c", "auto"):
-            raise ValueError(f"unknown downloader {mode!r}; use http, aria2c or auto")
-        if mode != "http" and aria2c.available():
-            return self._download_aria2c(url, dest, progress)
-        if mode == "aria2c":
-            raise HttpError("aria2c is not installed (install it or use downloader 'http')")
-        return self._download_http(url, dest, progress)
-
-    def _download_aria2c(
-        self, url: str, dest: str | Path, progress: Callable[[Progress], None] | None
-    ) -> Path:
-        """One download through pkit.lib.aria2c: resolved URL, client headers."""
-        headers = {key: value for key, value in self._headers.items() if key != "User-Agent"}
-        try:
-            return aria2c.download(
-                self.resolve_url(url),
-                dest,
-                headers=headers,
-                user_agent=self._headers.get("User-Agent"),
-                timeout=self.timeout,
-                progress=progress,
-            )
-        except shell.ShellError as exc:
-            # aria2c follows redirects itself, so the auth-drop policy of
-            # request() cannot apply hop by hop; the caller still verifies.
-            raise HttpError(str(exc)) from exc
-
-    def _download_http(
-        self, url: str, dest: str | Path, progress: Callable[[Progress], None] | None
-    ) -> Path:
-        """One download through this client's own request loop."""
         path = Path(dest)
         path.parent.mkdir(parents=True, exist_ok=True)
-        response = self.request("GET", url)
-        length = response.headers.get("Content-Length") or ""
-        total = int(length) if length.isdigit() else None
-        received = 0
-        start = time.monotonic()
+        offset = path.stat().st_size if resume and path.exists() else 0
+        headers = {"Range": f"bytes={offset}-"} if offset > 0 else None
         try:
-            with path.open("wb") as handle:
-                # Empty chunks are a no-op write; no guard needed.
-                while chunk := response.read(CHUNK_SIZE):
-                    handle.write(chunk)
-                    received += len(chunk)
-                    if progress is not None:
-                        elapsed = max(time.monotonic() - start, 1e-9)
-                        rate = received / elapsed
-                        eta = (total - received) / rate if total and total > received else None
-                        progress(Progress(received, total, rate, eta))
+            response = self.request("GET", url, headers=headers)
+        except HttpError as exc:
+            if offset > 0 and exc.status_code == 416:
+                # The range starts past the end: dest is already complete.
+                # The caller hash-verifies it and may delete and retry.
+                return path
+            raise
+        try:
+            if response.status_code == 206:
+                offset = self._verify_range(response, offset)
+                mode = "ab" if offset > 0 else "wb"
+            else:
+                # 200 (Range ignored) or a spontaneous 206 with no offset:
+                # stream the whole body from byte zero.
+                offset = 0
+                mode = "wb"
+            self._stream(response, path, offset, mode, progress=progress)
         except (OSError, http.client.HTTPException) as exc:
-            path.unlink(missing_ok=True)
+            if not resume:
+                path.unlink(missing_ok=True)
             raise HttpError(str(exc)) from exc
         except BaseException:
-            path.unlink(missing_ok=True)
+            if not resume:
+                path.unlink(missing_ok=True)
             raise
         finally:
             response.close()
         return path
+
+    def _verify_range(self, response: Response, offset: int) -> int:
+        """Validate a 206 against the offset we asked for.
+
+        A matching Content-Range ("bytes {offset}-...") keeps the offset
+        (append mode); a malformed or mismatched one falls back to a
+        full truncating download from zero.
+        """
+        content_range = response.headers.get("Content-Range") or ""
+        prefix = f"bytes {offset}-"
+        if content_range.startswith(prefix):
+            return offset
+        return 0
+
+    def _stream(
+        self,
+        response: Response,
+        path: Path,
+        offset: int,
+        mode: str,
+        *,
+        progress: bool | None,
+    ) -> None:
+        """Stream the body into path; compute total, rate and progress."""
+        length = response.headers.get("Content-Length") or ""
+        body = int(length) if length.isdigit() else None
+        if mode == "ab":
+            # A 206's Content-Length is the remaining tail, not the whole.
+            total = offset + body if body is not None else None
+        else:
+            total = body
+        show = progress if progress is not None else sys.stderr.isatty()
+        reporter = _Reporter(sys.stderr) if show else None
+        received = offset
+        start = time.monotonic()
+        try:
+            with path.open(mode) as handle:
+                # Empty chunks are a no-op write; no guard needed.
+                while chunk := response.read(CHUNK_SIZE):
+                    handle.write(chunk)
+                    received += len(chunk)
+                    if reporter is not None:
+                        elapsed = max(time.monotonic() - start, 1e-9)
+                        reporter.update(received, total, received - offset, elapsed)
+        finally:
+            if reporter is not None:
+                reporter.finish()
+
+
+class _Reporter:
+    """One carriage-returned progress line on stderr, throttled.
+
+    Diagnostics only, never correctness: the caller still verifies bytes.
+    """
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self._last = 0.0
+
+    def update(self, received: int, total: int | None, delta: int, elapsed: float) -> None:
+        now = time.monotonic()
+        if now - self._last < _PROGRESS_INTERVAL:
+            return
+        self._last = now
+        rate = delta / elapsed if elapsed > 0 else 0.0
+        self._stream.write(_progress_line(received, total, rate) + "\r")
+        self._stream.flush()
+
+    def finish(self) -> None:
+        self._stream.write("\n")
+        self._stream.flush()

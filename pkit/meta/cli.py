@@ -5,7 +5,6 @@ pkit meta load [--refresh] [--lang LANG] [SOURCE]    # JSON repo or source URL -
 pkit meta migrate                                    # apply pending schema migrations
 pkit meta validate                                   # orphan link rows, duplicate ids/identifiers
 pkit meta find TYPE [--where KEY=VALUE] ...          # list records, one JSON per line
-pkit meta gui [--host H] [--port P]                 # browse (and fix) it in Datasette
 """
 
 import argparse
@@ -16,15 +15,14 @@ from dataclasses import asdict
 from pkit.lib.cli import (
     EXIT_ERROR,
     EXIT_OK,
-    EXIT_TEMPFAIL,
     EXIT_USAGE,
+    exit_code_for,
     fail,
     run_tool,
 )
-from pkit.lib.http import HttpError
-from pkit.meta import dump, gui, load
+from pkit.meta import dump, load
 from pkit.meta.db import MetaDB
-from pkit.meta.models import RECORD_TYPES
+from pkit.meta.models import TYPE_BY_NAME
 from pkit.version import get_version
 
 __all__ = ["DESCRIPTION", "main"]
@@ -81,8 +79,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     find_cmd.add_argument(
         "record_type",
-        choices=sorted(RECORD_TYPES),
-        help="Record type: file, person, software, sound, text, video.",
+        choices=sorted(TYPE_BY_NAME),
+        help="Record type: person, software, sound, text, video.",
     )
     find_cmd.add_argument(
         "--where",
@@ -107,19 +105,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Print one JSON array instead of one record per line.",
     )
     find_cmd.set_defaults(func=_find)
-
-    gui_cmd = sub.add_parser(
-        "gui",
-        help="Browse the database in Datasette from PATH, writes enabled (Ctrl-C stops).",
-    )
-    gui_cmd.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
-    gui_cmd.add_argument("--port", type=int, default=8001, help="Port (default: 8001).")
-    gui_cmd.add_argument(
-        "--plugins-dir",
-        default=None,
-        help="Datasette plugins directory (default: [meta] plugins_dir or PKIT_META_PLUGINS_DIR).",
-    )
-    gui_cmd.set_defaults(func=_gui)
     return parser
 
 
@@ -135,15 +120,8 @@ def _dump(args: argparse.Namespace) -> int:
 def _load(args: argparse.Namespace) -> int:
     try:
         count = load.load(args.source, refresh=args.refresh, lang=args.lang)
-    except (OSError, ValueError) as exc:
-        return fail(str(exc), exit_code=EXIT_USAGE)
-    except HttpError as exc:
-        code = (
-            EXIT_TEMPFAIL
-            if exc.status_code is None or exc.status_code == 429 or exc.status_code >= 500
-            else EXIT_ERROR
-        )
-        return fail(str(exc), exit_code=code)
+    except Exception as exc:  # noqa: BLE001 - one diagnostic, one exit code
+        return fail(str(exc), exit_code=exit_code_for(exc))
     print(count)
     return EXIT_OK
 
@@ -208,13 +186,6 @@ def _find(args: argparse.Namespace) -> int:
         for row in rows:
             print(json.dumps(row, ensure_ascii=False, default=str))
     return EXIT_OK
-
-
-def _gui(args: argparse.Namespace) -> int:
-    try:
-        return gui.gui(host=args.host, port=args.port, plugins_dir=args.plugins_dir)
-    except (OSError, ValueError) as exc:
-        return fail(str(exc), exit_code=EXIT_USAGE)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

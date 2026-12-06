@@ -1,23 +1,25 @@
-"""Personal archive manager: CAS + symlinks locally, a location log in meta.
+"""Personal archive manager: CAS + symlinks locally, a repo-local manifest.
 
 Three layers, three truths:
-  git         names, directory layout, history (symlinks are committed)
+  git         names, directory layout, history (symlinks and .pkit are committed)
   filesystem  local content presence (.git/pkit-archive objects)
-  meta db     content identity (hashes, first tree name) + remote locations
+  manifest    content identity (hashes, sizes) + remote locations
+              (.pkit/manifest.json — plain JSON, no database)
 
 Every command takes a tree path and works on the CAS links under it; a
 single file, a CAS path or a "sha256:<hex>" id addresses one record.
-Library only: results are dataclasses, failures raise typed exceptions.
+Library only: results are dataclasses, failures raise the shared error
+types (ValueError, ArchiveError, pkit.lib.TransientError).
 """
 
 import os
-import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
 
+from pkit.archive import rclone as rclone_backend
+from pkit.archive import wayback as wayback_backend
 from pkit.archive.cas import (
     Entry,
     Hashes,
@@ -32,32 +34,35 @@ from pkit.archive.cas import (
     set_readonly,
     walk_files,
 )
-from pkit.archive.db import ArchiveDB, hashes_of
-from pkit.archive.errors import ArchiveError, InputError, TransientError
-from pkit.archive.rclone import RcloneBackend, map_rclone_error
+from pkit.archive.errors import ArchiveError
+from pkit.archive.manifest import (
+    MANIFEST_DIRNAME,
+    ManifestEntry,
+    find_manifest,
+    flush,
+    load,
+    locked,
+    register,
+)
 from pkit.archive.remote import WAYBACK, Status, selects, split_wayback
-from pkit.archive.wayback import STAGE_REMOTE, WaybackBackend
-from pkit.lib import Progress, config, shell
-from pkit.lib.rclone import RcloneError, list_paths
-from pkit.lib.rclone import delete as rclone_delete
-from pkit.meta.models import File
+from pkit.lib import config
+from pkit.lib.errors import PkitError, TransientError
+from pkit.lib.http import HttpClient
+from pkit.wayback.client import WaybackClient
 
 __all__ = [
     "AddResult",
     "ArchiveError",
     "Check",
-    "CleanupResult",
     "CopyResult",
     "DropResult",
     "FixResult",
     "ForgetResult",
     "GetResult",
-    "InputError",
+    "ManifestEntry",
     "MatchResult",
-    "TransientError",
     "VerifyResult",
     "add",
-    "cleanup",
     "copy",
     "drop",
     "find",
@@ -133,25 +138,43 @@ class GetResult:
     path: str
 
 
-@dataclass(frozen=True)
-class CleanupResult:
-    """What a stage cleanup found and did."""
-
-    remote: str
-    age: str
-    eligible: int
-    dry_run: bool
-
-
 def _wayback_url() -> str:
     """The configured public base URL for wayback capture links."""
     return config.resolve(config.load(), "archive", {"wayback_url": ""})["wayback_url"]
 
 
-def _backend(remote: str) -> RcloneBackend | WaybackBackend:
-    if remote.startswith(WAYBACK):
-        return WaybackBackend(remote.removeprefix(WAYBACK), base_url=_wayback_url())
-    return RcloneBackend(remote)
+class _Clients:
+    """The wayback/http pair for one command call, built on first need.
+
+    One WaybackClient and one HttpClient serve the whole call (never one
+    per location); the HttpClient shares the wayback client's worker
+    proxy but not its SPN2 Authorization headers — the host rewrite
+    happens per fetch.
+    """
+
+    def __init__(self) -> None:
+        self.wayback: WaybackClient | None = None
+        self.http: HttpClient | None = None
+
+    def pair(self) -> tuple[WaybackClient, HttpClient]:
+        if self.wayback is None:
+            self.wayback = WaybackClient()
+        if self.http is None:
+            self.http = HttpClient(worker_proxy=self.wayback.worker_proxy)
+        return self.wayback, self.http
+
+
+def _entry_for(entries: dict[str, ManifestEntry], record_id: str) -> ManifestEntry:
+    """Fetch one manifest entry or raise ValueError pointing at the missing step."""
+    entry = entries.get(record_id.removeprefix("sha256:"))
+    if entry is None:
+        raise ValueError(f"no file record for {record_id}; run add first")
+    return entry
+
+
+def _hashes_of(entry: ManifestEntry) -> Hashes:
+    """The hash set of one entry (the key is the sha256 fallback)."""
+    return Hashes(sha256=entry.sha256, sha1=entry.sha1, md5=entry.md5)
 
 
 def _record_ids(value: str | Path) -> tuple[str, ...]:
@@ -170,14 +193,14 @@ def _record_ids(value: str | Path) -> tuple[str, ...]:
     if path.is_dir() and not path.is_symlink():
         found = {named for item in walk_files(path) if (named := link_hash(item)) is not None}
         return tuple(f"sha256:{item}" for item in sorted(found))
-    raise InputError(f"cannot resolve a content hash from {value}")
+    raise ValueError(f"cannot resolve a content hash from {value}")
 
 
-def _has_location(record: File, prefix: str, cutoff: str | None) -> bool:
-    """True when the record carries a location starting with prefix — an
+def _has_location(entry: ManifestEntry, prefix: str, cutoff: str | None) -> bool:
+    """True when the entry carries a location starting with prefix — an
     old enough wayback capture when a cutoff is given (timestamps sort
     lexicographically; a malformed location is skipped, not fatal)."""
-    for item in record.locations:
+    for item in entry.locations:
         if not item.startswith(prefix):
             continue
         if cutoff is None:
@@ -186,7 +209,7 @@ def _has_location(record: File, prefix: str, cutoff: str | None) -> bool:
             continue
         try:
             timestamp, _ = split_wayback(item)
-        except InputError:
+        except ValueError:
             continue
         if timestamp < cutoff:
             return True
@@ -194,33 +217,36 @@ def _has_location(record: File, prefix: str, cutoff: str | None) -> bool:
 
 
 def add(
-    path: str | Path, *, db_path: str | Path | None = None, cas_dir: str | Path | None = None
+    path: str | Path, *, manifest_path: str | Path | None = None, cas_dir: str | Path | None = None
 ) -> AddResult:
     """Move content into the CAS, leave relative symlinks, register content.
 
     Foreign symlinks are never followed. Already-linked content is only
-    re-registered if missing from the database (and re-pointed if the CAS moved).
+    re-registered when missing from the manifest (and re-pointed if the
+    CAS moved). The manifest updates in memory and writes once at the end.
     """
     root = abs_path(path)
     cas = find_cas(root, cas_dir)
+    mpath = find_manifest(root, cas_dir=cas_dir, manifest_path=manifest_path)
     if root == cas or cas in root.parents:
-        raise InputError(f"cannot add files inside the CAS directory: {root}")
+        raise ValueError(f"cannot add files inside the CAS directory: {root}")
+    if mpath.parent.name == MANIFEST_DIRNAME:
+        pkit_dir = mpath.parent
+        if root == pkit_dir or pkit_dir in root.parents:
+            raise ValueError(f"cannot add files inside {pkit_dir}")
     added = relinked = skipped = 0
-    with ArchiveDB(db_path) as db:
+    with locked(cas):
+        entries = load(mpath)
         for item in walk_files(root):
             named = link_hash(item)
             if item.is_symlink():
-                obj = cas_path(cas, named) if named else None
-                if obj is None or not obj.exists():
+                if named is None or not cas_path(cas, named).exists():
                     skipped += 1
                     continue
-                stored = db.get(f"sha256:{named}")
-                stale = not isinstance(stored, File) or not (
-                    stored.sha256 and stored.sha1 and stored.md5
-                )
-                if stale:
-                    db.file_record(hash_file(obj), obj.stat().st_size, item.name)
-                    db.commit()
+                obj = cas_path(cas, named)
+                stored = entries.get(named)
+                if stored is None or not (stored.sha256 and stored.sha1 and stored.md5):
+                    entries[named] = ManifestEntry.of(hash_file(obj), obj.stat().st_size)
                 if make_link(item, obj):
                     relinked += 1
                 continue
@@ -228,16 +254,16 @@ def add(
             hashes = hash_file(item)
             obj = ingest(item, cas, hashes)
             make_link(item, obj)
-            db.file_record(hashes, size, item.name)
-            db.commit()
+            entries[hashes.sha256] = ManifestEntry.of(hashes, size)
             added += 1
+        flush(mpath, entries)
     return AddResult(added=added, relinked=relinked, skipped=skipped)
 
 
 def fix(path: str | Path, *, cas_dir: str | Path | None = None) -> FixResult:
     """Re-point CAS symlinks at the current root and re-assert object perms.
 
-    Pure filesystem: no database, no network. Dangling links are reported.
+    Pure filesystem: no manifest, no network. Dangling links are reported.
     """
     root = abs_path(path)
     cas = find_cas(root, cas_dir)
@@ -258,10 +284,18 @@ def fix(path: str | Path, *, cas_dir: str | Path | None = None) -> FixResult:
     return FixResult(relinked=relinked, permissions=permissions, missing=tuple(missing))
 
 
+def _verify_one(location: str, want: Hashes, clients: _Clients) -> Status:
+    """Verify one recorded location through its backend (rclone or wayback)."""
+    if location.startswith(WAYBACK):
+        client, _ = clients.pair()
+        return wayback_backend.verify_wayback(client, location, want)
+    return rclone_backend.verify_location(location, want)
+
+
 def drop(
     path: str | Path,
     *,
-    db_path: str | Path | None = None,
+    manifest_path: str | Path | None = None,
     cas_dir: str | Path | None = None,
 ) -> tuple[DropResult, ...]:
     """Delete local objects after proving one remote copy still exists.
@@ -271,55 +305,58 @@ def drop(
     they remember the name and the hash.
     """
     cas = find_cas(abs_path(path), cas_dir)
+    mpath = find_manifest(abs_path(path), cas_dir=cas_dir, manifest_path=manifest_path)
+    entries = load(mpath)
     results: list[DropResult] = []
-    with ArchiveDB(db_path) as db:
-        for record_id in _record_ids(path):
-            obj = cas_path(cas, record_id.removeprefix("sha256:"))
-            if not obj.exists():
-                raise InputError(f"no local copy of {record_id}")
-            record = db.load_file(record_id)
-            if not record.locations:
-                raise ArchiveError(f"{record_id} has no remote copy; refusing to drop")
-            hashes = hashes_of(record)
-            transient: TransientError | None = None
-            last_error: ArchiveError | None = None
-            checked = False
-            for location in record.locations:
-                try:
-                    with _backend(location) as backend:
-                        status = backend.verify(location, hashes)
-                except TransientError as exc:
-                    transient = exc
-                    continue
-                except ArchiveError as exc:
-                    last_error = exc
-                    continue
-                checked = True
-                if status == "ok":
-                    obj.unlink()
-                    results.append(DropResult(record_id=record_id, location=location))
-                    break
-            else:
-                if transient is not None:
-                    raise transient
-                if not checked and last_error is not None:
-                    raise last_error
-                raise ArchiveError(f"no remote copy of {record_id} verified; refusing to drop")
+    clients = _Clients()
+    for record_id in _record_ids(path):
+        obj = cas_path(cas, record_id.removeprefix("sha256:"))
+        if not obj.exists():
+            raise ValueError(f"no local copy of {record_id}")
+        entry = _entry_for(entries, record_id)
+        if not entry.locations:
+            raise ArchiveError(f"{record_id} has no remote copy; refusing to drop")
+        hashes = _hashes_of(entry)
+        transient: TransientError | None = None
+        last_error: Exception | None = None
+        checked = False
+        for location in entry.locations:
+            try:
+                status = _verify_one(location, hashes, clients)
+            except TransientError as exc:
+                transient = exc
+                continue
+            except (ValueError, OSError, PkitError) as exc:
+                last_error = exc
+                continue
+            checked = True
+            if status == "ok":
+                obj.unlink()
+                results.append(DropResult(record_id=record_id, location=location))
+                break
+        else:
+            if transient is not None:
+                raise transient
+            if not checked and last_error is not None:
+                raise last_error
+            raise ArchiveError(f"no remote copy of {record_id} verified; refusing to drop")
     return tuple(results)
 
 
 def forget(
     path: str | Path,
     *,
-    db_path: str | Path | None = None,
+    manifest_path: str | Path | None = None,
     cas_dir: str | Path | None = None,
 ) -> ForgetResult:
-    """Delete records for dangling links. Refuses while the object exists."""
+    """Delete manifest entries for dangling links. Refuses while the object exists."""
     root = abs_path(path)
     cas = find_cas(root, cas_dir)
+    mpath = find_manifest(root, cas_dir=cas_dir, manifest_path=manifest_path)
     forgotten: set[str] = set()
     kept: list[str] = []
-    with ArchiveDB(db_path) as db:
+    with locked(cas):
+        entries = load(mpath)
         for item in walk_files(root):
             named = link_hash(item)
             if named is None:
@@ -327,92 +364,140 @@ def forget(
             if cas_path(cas, named).exists():
                 kept.append(str(item))
                 continue
-            record_id = f"sha256:{named}"
-            if db.delete(record_id):
-                forgotten.add(record_id)
+            if named in entries:
+                del entries[named]
+                forgotten.add(f"sha256:{named}")
+        flush(mpath, entries)
     return ForgetResult(forgotten=tuple(sorted(forgotten)), kept=tuple(kept))
+
+
+def _list_destination(
+    remote: str, *, url: str, client: WaybackClient | None
+) -> tuple[Sequence, WaybackClient | None]:
+    """One listing of a destination remote; the wayback client comes back for reuse."""
+    if remote.startswith(WAYBACK):
+        if client is None:
+            client = WaybackClient()
+        return wayback_backend.list_wayback(
+            remote.removeprefix(WAYBACK), base_url=url, client=client
+        ), client
+    return rclone_backend.list_remote(remote), client
 
 
 def match(
     remote: str,
     *,
-    db_path: str | Path | None = None,
+    manifest_path: str | Path | None = None,
+    cas_dir: str | Path | None = None,
 ) -> MatchResult:
-    """Register remote copies of known content. One listing, no transfer."""
-    with ArchiveDB(db_path) as db:
-        index = db.hash_index()
+    """Register remote copies of known content. One listing, no transfer.
+
+    The manifest updates in memory and writes once at the end.
+    """
+    start = Path.cwd()
+    mpath = find_manifest(start, cas_dir=cas_dir, manifest_path=manifest_path)
+    cas = find_cas(start, cas_dir)
+    url = _wayback_url()
+    with locked(cas):
+        entries = load(mpath)
+        index = _hash_index(entries)
         matched = unknown = no_hash = 0
-        with _backend(remote) as backend:
-            for item in backend.list():
-                if not item.hashes:
-                    no_hash += 1
-                    continue
-                ids = {index[token] for token in item.hashes if token in index}
-                if not ids:
-                    unknown += 1
-                    continue
-                for record_id in sorted(ids):
-                    db.register(record_id, [item.location])
-                    matched += 1
-                db.commit()
+        items, _ = _list_destination(remote, url=url, client=None)
+        for item in items:
+            if not item.hashes:
+                no_hash += 1
+                continue
+            ids = {index[token] for token in item.hashes if token in index}
+            if not ids:
+                unknown += 1
+                continue
+            for sha in sorted(ids):
+                register(entries, sha, [item.location])
+                matched += 1
+        flush(mpath, entries)
     return MatchResult(matched=matched, unknown=unknown, no_hash=no_hash)
 
 
-def _copy_entries(root: Path, cas: Path, db: ArchiveDB) -> list[Entry]:
+def _hash_index(entries: dict[str, ManifestEntry]) -> dict[str, str]:
+    """Every known hash token mapped to its sha256 key (one pass, O(1) lookup)."""
+    index: dict[str, str] = {}
+    for sha, entry in entries.items():
+        for algo, value in (("sha256", sha), ("sha1", entry.sha1), ("md5", entry.md5)):
+            if value:
+                index[f"{algo}:{value}"] = sha
+    return index
+
+
+def _copy_entries(root: Path, cas: Path, entries: dict[str, ManifestEntry]) -> list[Entry]:
     """Every present CAS link under root, named relative to the tree base."""
     base = root if root.is_dir() and not root.is_symlink() else root.parent
-    entries: list[Entry] = []
+    out: list[Entry] = []
     for item in walk_files(root):
         named = link_hash(item)
         if named is None or not cas_path(cas, named).exists():
             continue
-        record = db.load_file(f"sha256:{named}")
-        entries.append(
+        entry = entries.get(named)
+        if entry is None:
+            continue
+        out.append(
             Entry(
                 path=item,
                 relpath=Path(os.path.relpath(item, base)).as_posix(),
-                size=record.size,
-                hashes=hashes_of(record),
+                size=entry.size,
+                hashes=_hashes_of(entry),
             )
         )
-    return entries
+    return out
 
 
 def copy(
     path: str | Path,
     remote: str,
     *,
-    db_path: str | Path | None = None,
+    manifest_path: str | Path | None = None,
     cas_dir: str | Path | None = None,
 ) -> CopyResult:
     """Check the destination, transfer only what is missing, register results.
 
     Content is uploaded under its meaningful tree names, never hash names.
     Run add first: copy operates on CAS links whose object is present.
+    Completed uploads are flushed even when the batch dies mid-way.
     """
     root = abs_path(path)
     cas = find_cas(root, cas_dir)
-    with ArchiveDB(db_path) as db:
-        entries = _copy_entries(root, cas, db)
-        with _backend(remote) as backend:
-            present = {token for item in backend.list() for token in item.hashes}
-            missing = [entry for entry in entries if not set(entry.hashes.identifiers) & present]
-            wanted = {
-                token: entry.hashes.record_id
-                for entry in missing
-                for token in entry.hashes.identifiers
-            }
-            registered: set[str] = set()
-            for item in backend.copy(root, missing):
+    mpath = find_manifest(root, cas_dir=cas_dir, manifest_path=manifest_path)
+    url = _wayback_url()
+    with locked(cas):
+        entries = load(mpath)
+        wanted_entries = _copy_entries(root, cas, entries)
+        items, client = _list_destination(remote, url=url, client=None)
+        present = {token for item in items for token in item.hashes}
+        missing = [entry for entry in wanted_entries if not set(entry.hashes.identifiers) & present]
+        wanted = {
+            token: entry.hashes.sha256 for entry in missing for token in entry.hashes.identifiers
+        }
+        registered: set[str] = set()
+        try:
+            if remote.startswith(WAYBACK):
+                landed = wayback_backend.copy_wayback(
+                    remote.removeprefix(WAYBACK),
+                    root,
+                    missing,
+                    base_url=url,
+                    client=client or WaybackClient(),
+                )
+            else:
+                landed = rclone_backend.copy_to_remote(remote, root, missing)
+            for item in landed:
                 ids = {wanted[token] for token in item.hashes if token in wanted}
-                for record_id in sorted(ids):
-                    db.register(record_id, [item.location])
+                for sha in sorted(ids):
+                    register(entries, sha, [item.location])
                     registered.add(item.location)
-                if ids:
-                    db.commit()
+        finally:
+            flush(mpath, entries)  # keep completed uploads on a mid-batch death
     return CopyResult(
         copied=len(missing),
-        present=len(entries) - len(missing),
+        present=len(wanted_entries) - len(missing),
         locations=tuple(sorted(registered)),
     )
 
@@ -421,48 +506,46 @@ def verify(
     path: str | Path,
     remotes: Sequence[str] = (),
     *,
-    db_path: str | Path | None = None,
+    manifest_path: str | Path | None = None,
     cas_dir: str | Path | None = None,
 ) -> tuple[VerifyResult, ...]:
     """Check content against local and remote copies. Reports, never prunes.
 
     A tree path checks every CAS link under it, one result per record.
     Works with no local file: the hash comes from a dangling link, a CAS
-    object name or the record id. "local" is a pseudo-location.
+    object name or the record id. "local" is a pseudo-location. The
+    manifest is read without a lock, so sweeps run in parallel.
     """
     record_ids = _record_ids(path)
     try:
         cas = find_cas(abs_path(path), cas_dir)
-    except InputError:
+    except ValueError:
         cas = None
     url = _wayback_url()
+    mpath = find_manifest(abs_path(path), cas_dir=cas_dir, manifest_path=manifest_path)
+    entries = load(mpath)
     results: list[VerifyResult] = []
-    # Read-only connection: sweeps run verify in parallel and must not
-    # contend for the SQLite write lock on connect.
-    with ArchiveDB(db_path, readonly=True) as db:
-        for record_id in record_ids:
-            record = db.load_file(record_id)
-            hashes = hashes_of(record)
-            checks: list[Check] = []
-            if not remotes or "local" in remotes:
-                if cas is None:
-                    local_status: Status = "unknown"
+    clients = _Clients()
+    for record_id in record_ids:
+        entry = _entry_for(entries, record_id)
+        hashes = _hashes_of(entry)
+        checks: list[Check] = []
+        if not remotes or "local" in remotes:
+            if cas is None:
+                local_status: Status = "unknown"
+            else:
+                obj = cas_path(cas, entry.sha256)
+                if not obj.exists():
+                    local_status = "missing"
                 else:
-                    obj = cas_path(cas, hashes.sha256)
-                    if not obj.exists():
-                        local_status = "missing"
-                    else:
-                        local_status = (
-                            "ok" if hash_file(obj).sha256 == hashes.sha256 else "mismatch"
-                        )
-                checks.append(Check(location="local", status=local_status))
-            wanted = [item for item in remotes if item != "local"]
-            for location in record.locations:
-                if remotes and not any(selects(location, item, url) for item in wanted):
-                    continue
-                with _backend(location) as backend:
-                    checks.append(Check(location=location, status=backend.verify(location, hashes)))
-            results.append(VerifyResult(record_id=record_id, checks=tuple(checks)))
+                    local_status = "ok" if hash_file(obj).sha256 == entry.sha256 else "mismatch"
+            checks.append(Check(location="local", status=local_status))
+        wanted = [item for item in remotes if item != "local"]
+        for location in entry.locations:
+            if remotes and not any(selects(location, item, url) for item in wanted):
+                continue
+            checks.append(Check(location=location, status=_verify_one(location, hashes, clients)))
+        results.append(VerifyResult(record_id=record_id, checks=tuple(checks)))
     return tuple(results)
 
 
@@ -486,21 +569,20 @@ def _get_linkable(path: str | Path, target: Path, cas: Path, *, is_tree: bool) -
     )
 
 
-def _get_locations(record: File, remote: str | None, url: str, hashes: Hashes) -> list[str]:
+def _get_locations(entry: ManifestEntry, remote: str | None, url: str, hashes: Hashes) -> list[str]:
     """Recorded copies matching remote, or the remote's listing as fallback."""
     candidates = [
-        location
-        for location in record.locations
-        if remote is None or selects(location, remote, url)
+        location for location in entry.locations if remote is None or selects(location, remote, url)
     ]
     if candidates or remote is None:
         return candidates
-    with _backend(remote) as backend:
-        return [
-            entry.location
-            for entry in backend.list()
-            if set(entry.hashes) & set(hashes.identifiers)
-        ]
+    if remote.startswith(WAYBACK):
+        items = wayback_backend.list_wayback(
+            remote.removeprefix(WAYBACK), base_url=url, client=WaybackClient()
+        )
+    else:
+        items = rclone_backend.list_remote(remote)
+    return [item.location for item in items if set(item.hashes) & set(hashes.identifiers)]
 
 
 def _local_result(
@@ -511,25 +593,29 @@ def _local_result(
     return GetResult(record_id=record_id, location=location, path=str(obj))
 
 
-def _fetch_candidate(
-    location: str,
-    hashes: Hashes,
-    cas: Path,
-    progress: Callable[[Progress], None] | None,
-) -> bool:
-    """Download one location into the CAS; False when it does not verify."""
-    with tempfile.TemporaryDirectory() as tmp:
-        dest = Path(tmp) / hashes.sha256
-        try:
-            with _backend(location) as backend:
-                backend.fetch(location, dest, progress=progress)
-        except TransientError:
-            raise
-        except ArchiveError:
-            return False
-        if not dest.exists() or hash_file(dest).sha256 != hashes.sha256:
-            return False
-        ingest(dest, cas, hashes)
+def _fetch_candidate(location: str, hashes: Hashes, cas: Path, clients: _Clients) -> bool:
+    """Download one location into the CAS; False when it does not verify.
+
+    Downloads stage in <cas>/tmp/<sha256>.part and resume from there: a
+    TransientError or interrupt keeps the .part for the retry; a
+    finished-but-wrong hash deletes it before the next candidate.
+    """
+    part = cas / "tmp" / f"{hashes.sha256}.part"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if location.startswith(WAYBACK):
+            client, http = clients.pair()
+            wayback_backend.fetch_wayback(client, http, location, part)
+        else:
+            rclone_backend.fetch_location(location, part)
+    except TransientError:
+        raise
+    except (ValueError, OSError, PkitError):
+        return False
+    if not part.exists() or hash_file(part).sha256 != hashes.sha256:
+        part.unlink(missing_ok=True)
+        return False
+    ingest(part, cas, hashes)
     return True
 
 
@@ -537,30 +623,29 @@ def _restore(
     record_id: str,
     item: Path,
     *,
+    entries: dict[str, ManifestEntry],
     cas: Path,
     remote: str | None,
     url: str,
     linkable: bool,
-    db: ArchiveDB,
-    progress: Callable[[Progress], None] | None,
+    clients: _Clients,
 ) -> GetResult:
-    record = db.load_file(record_id)
-    hashes = hashes_of(record)
-    obj = cas_path(cas, hashes.sha256)
+    entry = _entry_for(entries, record_id)
+    hashes = _hashes_of(entry)
+    obj = cas_path(cas, entry.sha256)
     if obj.exists():
         return _local_result(record_id, item, obj, linkable=linkable)
 
     transient: TransientError | None = None
-    for location in _get_locations(record, remote, url, hashes):
+    for location in _get_locations(entry, remote, url, hashes):
         try:
-            fetched = _fetch_candidate(location, hashes, cas, progress)
+            fetched = _fetch_candidate(location, hashes, cas, clients)
         except TransientError as exc:
             transient = exc
             continue
         if not fetched:
             continue
-        db.register(record_id, [location])
-        db.commit()
+        register(entries, entry.sha256, [location])
         return _local_result(record_id, item, obj, linkable=linkable, location=location)
     if transient is not None:
         raise transient
@@ -571,41 +656,47 @@ def get(
     path: str | Path,
     remote: str | None = None,
     *,
-    db_path: str | Path | None = None,
+    manifest_path: str | Path | None = None,
     cas_dir: str | Path | None = None,
-    progress: Callable[[Progress], None] | None = None,
 ) -> tuple[GetResult, ...]:
     """Restore local objects from remote copies, verifying the bytes.
 
     A tree path restores every CAS link under it and re-points the links.
-    The DB resolves addresses; the download itself is the proof. A mismatch
-    never reaches the CAS. progress, when given, is forwarded to the
-    backend's fetch (wayback/http downloads report it; rclone fetches are
-    short and stay silent).
+    The manifest resolves addresses; the download itself is the proof. A
+    mismatch never reaches the CAS. One client pair serves the whole
+    call; progress is the transport's own inline TTY line (silent when
+    piped). Locations registered during the run are flushed even when a
+    later item fails.
     """
     target = abs_path(path)
     cas = find_cas(target, cas_dir)
+    mpath = find_manifest(target, cas_dir=cas_dir, manifest_path=manifest_path)
     is_tree = target.is_dir() and not target.is_symlink()
     wanted = _get_wanted(path, target, is_tree=is_tree)
     # ids and CAS paths have no tree link to repair; tree links and single
     # tree paths are re-pointed at the restored object
     linkable = _get_linkable(path, target, cas, is_tree=is_tree)
     url = _wayback_url()
+    clients = _Clients()
     results: list[GetResult] = []
-    with ArchiveDB(db_path) as db:
-        for item, record_id in wanted:
-            results.append(
-                _restore(
-                    record_id,
-                    item,
-                    cas=cas,
-                    remote=remote,
-                    url=url,
-                    linkable=linkable,
-                    db=db,
-                    progress=progress,
+    with locked(cas):
+        entries = load(mpath)
+        try:
+            for item, record_id in wanted:
+                results.append(
+                    _restore(
+                        record_id,
+                        item,
+                        entries=entries,
+                        cas=cas,
+                        remote=remote,
+                        url=url,
+                        linkable=linkable,
+                        clients=clients,
+                    )
                 )
-            )
+        finally:
+            flush(mpath, entries)  # keep registered locations from a partial run
     return tuple(results)
 
 
@@ -613,11 +704,33 @@ def remove_location(
     path: str | Path,
     location: str,
     *,
-    db_path: str | Path | None = None,
-) -> tuple[File, ...]:
+    manifest_path: str | Path | None = None,
+    cas_dir: str | Path | None = None,
+) -> tuple[ManifestEntry, ...]:
     """Drop one recorded remote copy after a verify report."""
-    with ArchiveDB(db_path) as db:
-        return tuple(db.remove_location(record_id, location) for record_id in _record_ids(path))
+    start = abs_path(path)
+    mpath = find_manifest(start, cas_dir=cas_dir, manifest_path=manifest_path)
+    cas = find_cas(start, cas_dir)
+    results: list[ManifestEntry] = []
+    with locked(cas):
+        entries = load(mpath)
+        for record_id in _record_ids(path):
+            entry = _entry_for(entries, record_id)
+            kept = tuple(item for item in entry.locations if item != location)
+            updated = ManifestEntry(
+                sha256=entry.sha256,
+                size=entry.size,
+                sha1=entry.sha1,
+                md5=entry.md5,
+                locations=kept,
+            )
+            entries[entry.sha256] = updated
+            results.append(updated)
+        flush(mpath, entries)
+    return tuple(results)
+
+
+_SORTS = ("id", "-id", "size", "-size")
 
 
 def find(
@@ -625,22 +738,24 @@ def find(
     *,
     location: str | None = None,
     days: float | None = None,
-    sort: str = "-updated_at",
+    sort: str = "id",
     limit: int | None = None,
     offset: int = 0,
-    db_path: str | Path | None = None,
-) -> tuple[File, ...]:
-    """List file records: a path's ids, or the whole database, filtered.
+    manifest_path: str | Path | None = None,
+) -> tuple[ManifestEntry, ...]:
+    """List manifest entries: a path's ids, or the whole manifest, filtered.
 
     path borrows verify's resolution — a tree (one id per CAS link under
-    it), a file, a CAS path or a "sha256:<hex>" id; None means every file
-    record. location keeps records carrying one that starts with it (e.g.
+    it), a file, a CAS path or a "sha256:<hex>" id; None means every
+    record. location keeps entries carrying one that starts with it (e.g.
     "wayback:", "ia:"); days, with it, keeps only wayback captures older
     than that many days (the CDX index lags; after about a month, look
-    again) and implies location="wayback:". sort, limit and offset are
-    the db.find() vocabulary. A read-only connection; reports, never
-    prunes — pipe the ids into verify or batch-run for the doing.
+    again) and implies location="wayback:". sort is id, -id, size or
+    -size (default: id); limit and offset page through the results. A
+    read-only pass over the manifest — reports, never prunes.
     """
+    if sort not in _SORTS:
+        raise ValueError(f"unknown sort {sort!r}; use one of {', '.join(_SORTS)}")
     if days is not None and location is None:
         location = WAYBACK
     cutoff = (
@@ -649,35 +764,20 @@ def find(
         else time.strftime("%Y%m%d%H%M%S", time.gmtime(time.time() - days * 86400))
     )
     wanted = set(_record_ids(path)) if path is not None else None
-    found: list[File] = []
-    with ArchiveDB(db_path, readonly=True) as db:
-        for record in cast(list[File], db.find(File, sort=sort)):
-            if wanted is not None and record.id not in wanted:
-                continue
-            if location is not None and not _has_location(record, location, cutoff):
-                continue
-            found.append(record)
+    start = Path.cwd() if path is None else abs_path(path)
+    mpath = find_manifest(start, manifest_path=manifest_path)
+    entries = load(mpath)
+    found = [
+        entry
+        for sha, entry in entries.items()
+        if wanted is None or f"sha256:{sha}" in wanted
+        if location is None or _has_location(entry, location, cutoff)
+    ]
+    if sort in ("id", "-id"):
+        found.sort(key=lambda entry: entry.sha256)
+    else:
+        found.sort(key=lambda entry: entry.size)
+    if sort.startswith("-"):
+        found.reverse()
     end = None if limit is None else offset + limit
     return tuple(found[offset:end])
-
-
-def cleanup(
-    age: str = "35d",
-    *,
-    dry_run: bool = False,
-    remote: str = STAGE_REMOTE,
-) -> CleanupResult:
-    """Delete staged files older than the safety window (35 days).
-
-    Wayback is unreliable for weeks after a capture, so staging is kept as
-    a safety copy until the stale captures have been re-verified (find
-    with --location wayback: --days, then verify — see docs/archive.org)
-    and the window has passed. rclone does the age filtering; nothing
-    younger is touched.
-    """
-    try:
-        paths = list_paths(remote, min_age=age)
-        rclone_delete(remote, min_age=age, dry_run=dry_run)
-    except (RcloneError, shell.ShellError) as exc:
-        map_rclone_error(exc)
-    return CleanupResult(remote=remote, age=age, eligible=len(paths), dry_run=dry_run)

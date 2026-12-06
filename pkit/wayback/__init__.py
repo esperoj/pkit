@@ -5,16 +5,12 @@ from .client import (
     DEFAULT_LOCK_FILE,
     ENV_ACCESS_KEY,
     ENV_SECRET_KEY,
-    AuthError,
     CdxCapture,
-    InputError,
-    JobFailedError,
-    JobTimeoutError,
-    RateLimitError,
     SaveOptions,
     SaveResult,
     WaybackClient,
     WaybackError,
+    distinct_captures,
 )
 
 __all__ = [
@@ -22,14 +18,10 @@ __all__ = [
     "DEFAULT_LOCK_FILE",
     "ENV_ACCESS_KEY",
     "ENV_SECRET_KEY",
-    "AuthError",
     "CdxCapture",
-    "InputError",
-    "JobFailedError",
-    "JobTimeoutError",
-    "RateLimitError",
     "SaveOptions",
     "SaveResult",
     "WaybackClient",
     "WaybackError",
+    "distinct_captures",
 ]
