@@ -780,3 +780,19 @@ Plan for this when v1
   - Run =make check= (=format-check=, =lint=, =typecheck=, =coverage=) and verify all unit,
     integration, and e2e tests pass cleanly.
   - Tags: :docs: :verification:
+* TODO Replace SQLite and JSON repo sync in pkit.meta with stateless Markdown+YAML emission
+  - Align =pkit.meta= with the toolkit philosophy (zero DB sync overhead, plain-text 20-year longevity, external tools like =zk= own indexing/querying later; tasks stay in single-file Org outside =pkit=).
+  - Keep =pkit.archive= (CAS + =.pkit/manifest.json=) and =pkit.wayback= intact.
+  - Remove SQLite and repo-sync machinery:
+    - Delete =pkit/lib/sql.py=, =pkit/lib/sqlite.py=, =pkit/meta/migrations/=, =pkit/meta/db.py=, =pkit/meta/dump.py=, =pkit/meta/serialize.py=, and =scripts/meta-gui=.
+    - Remove =db_path=, =repo_path=, =migrations_dir=, and =plugins_dir= config/docs (=datasette= no longer used).
+    - Simplify =pkit/meta/models.py=: drop SQL/link-table helpers (=Link=, =stored_models=, =scalar_fields=, =json_fields=, =array_fields=, =UNIQUE_FIELDS=); flatten =Text.author_ids= into plain =authors: list[str]=.
+    - Collapse speculative =pkit/meta/source.py= protocol into plain functions + frozen dataclasses unless a second source exists.
+    - Remove repo-sync / =MetaDB= loading from =pkit/meta/load.py=.
+  - Make =pkit.meta= a stateless fetcher/formatter (like =pkit.wayback=):
+    - Keep =pkit/meta/wikidata/= normalization, language rules, and =pkit/meta/config.py= (=lang=, =worker_proxy=).
+    - Expose =pkit meta fetch SOURCE [--lang LANG] [--json]= (reading stdin when omitted or =-=): fetches external metadata and emits Markdown with YAML frontmatter (=--- ... ---=) to stdout (or JSON with =--json=).
+    - Serialize YAML frontmatter in stdlib Python with zero runtime dependencies (emit-only; =pkit= never parses =.md= files back).
+    - Preserve shared error exit codes (=ValueError= -> 2, =TransientError= -> 75, =PkitError= -> 1).
+  - Update =README.org=, =AGENTS.md=, =docs/meta.org=, =docs/scripts.org=, =tests/unit/test_boundaries.py=, and replace obsolete DB/migration/GUI tests with stateless Markdown+YAML and =--json= contract tests; verify with =make check=.
+  - Tags: :meta: :sqlite: :markdown: :refactor: :simplify:
