@@ -960,3 +960,42 @@ Plan for this when v1
     passthrough needs nothing). The duplicate version test is gone and the
     wayback test uses the full flag. =make check= green (611 passed, 3 env
     skips); boundaries stay green.
+
+* DONE Audit the test suite for stale tests; lift wayback client tests to the public API
+  - Verdict on the "removed features still tested" claim: refuted. Every test,
+    import, and monkeypatch target in =tests/= resolves against the current
+    source (the removed =batch-copy=, aria2c wrapper, =verify-wayback= SDK/CLI,
+    =cleanup=, and meta =dump=/=load= took their tests with them when they were
+    removed). The tests that *mention* removed features are tombstones that
+    assert the removal itself (=test_cleanup_command_is_gone=,
+    =test_removed_commands_are_usage_errors=, help-text assertions) —
+    regression guards, not stale code.
+  - =tests/unit/test_wayback_client.py= rewritten: =save_url()= and =cdx()= are
+    the only entry points exercised. The private seams (_request, _endpoint,
+    _locked, _wait_for_availability, _submit_save_job, _poll_save_job, _http,
+    _default_lock_file) are gone from the file; their branches are covered
+    implicitly by driving the boundary fakes (FakeHttpClient routes/queue, a
+    real local server, recorded sleeps and a patched clock). Host resolution
+    is pinned by programming the fake transport to answer only
+    =https://{host}/...= — a stray host fails loudly with no route.
+    =save_flow()= programs the standard round-trip once for every test.
+    Coverage of =pkit/wayback/client.py= stays 100% (174 stmts, 38 branches).
+  - Folded, not lost: the three _request payload-shape tests are covered by
+    the cdx row parsing / non-JSON body / save round-trip tests; both _locked
+    tests by the lock-file-created-during-save_url test (file branch) and every
+    lock_file="" test (disabled branch); test_save_url_success and
+    test_poll_save_job_success by the full round-trip. 59 -> 50 tests, all
+    duplicates or internals-only stubs.
+  - =tests/integration/test_save_flow.py=: the two SDK tests that reached into
+    =client._http= with patch_transport now inject conftest's FakeHttpClient
+    and assert the request log (canonical host order; mirror rewrites every
+    request while results stay canonical).
+  - =tests/conftest.py=: the =client= fixture shares the =fake_http= instance
+    so tests can program routes on the transport their client uses.
+  - =tests/e2e/test_cli_e2e.py=: the version string comes from
+    =importlib.metadata.version("pkit")= (the same distribution the child
+    processes resolve), so =make bump= can no longer leave the e2e suite
+    asserting a stale hard-coded version.
+  - Tags: :tests: :refactor: :wayback:
+  - Done: =make check= green; 602 passed, 3 env skips; overall coverage
+    unchanged at 98% with identical missing-line sets.

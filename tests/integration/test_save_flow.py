@@ -4,16 +4,14 @@ The CLI talks to a genuine http.server through --worker-proxy, so
 authentication headers, form bodies and status mapping all cross the
 wire for real. The proxy unwraps the target URL; the default host stays
 canonical, and a configured mirror changes the wrapped URL instead.
+The SDK-level tests drive the same contracts through the injected fake
+transport (conftest's FakeHttpClient): no client internals are touched.
 """
 
 import json
-from typing import Any
 from urllib.parse import parse_qs
 
-from tests.conftest import FakeResponse
-
 from pkit.lib.cli import EXIT_ERROR, EXIT_TEMPFAIL, EXIT_USAGE
-from pkit.lib.http import Response
 from pkit.wayback.cli import main
 from pkit.wayback.client import BASE_URL, WaybackClient
 
@@ -197,33 +195,20 @@ def test_sdk_save_success(http_server, disable_sleep):
     assert parse_qs(post["body"])["url"] == ["http://example.com"]
 
 
-def _json_response(payload: dict) -> FakeResponse:
-    return FakeResponse(json=payload)
+def test_sdk_save_flow_hits_the_canonical_host(fake_http, disable_sleep):
+    """Default SDK traffic walks the canonical host, in request order."""
+    fake_http.on(f"{BASE_URL}/save/status/user", json={"available": 1})
+    fake_http.on(f"{BASE_URL}/save", json={"job_id": "job1"})
+    fake_http.on(
+        f"{BASE_URL}/save/status/job1",
+        json={"status": "success", "timestamp": "123", "original_url": "http://example.com"},
+    )
 
-
-def test_sdk_defaults_to_canonical_host(patch_transport, disable_sleep):
-    """Default traffic goes to the canonical host; results stay canonical."""
-    seen: list[str] = []
-
-    def handler(method: str, url: str, **kwargs: Any) -> Response:
-        seen.append(url)
-        path = url.partition("?")[0]
-        if path.endswith("/save/status/user"):
-            return _json_response({"available": 1})
-        if path.endswith("/save"):
-            return _json_response({"job_id": "job1"})
-        if path.endswith("/save/status/job1"):
-            return _json_response(
-                {"status": "success", "timestamp": "123", "original_url": "http://example.com"}
-            )
-        raise AssertionError(f"unexpected request: {method} {url}")
-
-    client = WaybackClient(api_key="k", api_secret="s", lock_file="")
-    patch_transport(client._http, handler)
+    client = WaybackClient(api_key="k", api_secret="s", lock_file="", http=fake_http)
     result = client.save_url("http://example.com")
 
     # The _t cache-buster query is the only varying part; drop it.
-    assert [url.partition("?")[0] for url in seen] == [
+    assert [r["url"].partition("?")[0] for r in fake_http.requests] == [
         f"{BASE_URL}/save/status/user",
         f"{BASE_URL}/save",
         f"{BASE_URL}/save/status/job1",
@@ -231,15 +216,20 @@ def test_sdk_defaults_to_canonical_host(patch_transport, disable_sleep):
     assert result.archive_url == f"{BASE_URL}/web/123id_/http://example.com"
 
 
-def test_sdk_host_override_rewrites_requests(patch_transport, disable_sleep):
-    seen: list[str] = []
+def test_sdk_host_override_rewrites_requests(fake_http, disable_sleep):
+    """A mirror host takes every request; results stay canonical."""
+    host = "https://my.mirror"
+    fake_http.on(f"{host}/save/status/user", json={"available": 1})
+    fake_http.on(f"{host}/save", json={"job_id": "job1"})
+    fake_http.on(
+        f"{host}/save/status/job1",
+        json={"status": "success", "timestamp": "1"},
+    )
 
-    def handler(method: str, url: str, **kwargs: Any) -> Response:
-        seen.append(url)
-        return _json_response({"available": 1})
+    client = WaybackClient(
+        api_key="k", api_secret="s", lock_file="", host="my.mirror", http=fake_http
+    )
+    result = client.save_url("http://example.com")
 
-    client = WaybackClient(api_key="k", api_secret="s", lock_file="", host="my.mirror")
-    patch_transport(client._http, handler)
-    client._wait_for_availability()
-
-    assert [url.partition("?")[0] for url in seen] == ["https://my.mirror/save/status/user"]
+    assert all(r["url"].startswith(host) for r in fake_http.requests)
+    assert result.archive_url == f"{BASE_URL}/web/1id_/http://example.com"

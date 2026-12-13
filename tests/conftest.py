@@ -482,16 +482,15 @@ def patch_save_url(monkeypatch):
 
 
 @pytest.fixture
-def client() -> Generator[WaybackClient]:
-    """SDK client with a fake transport and the lock disabled."""
-    c = WaybackClient(
+def client(fake_http) -> Generator[WaybackClient]:
+    """SDK client over the shared fake transport, lock disabled."""
+    yield WaybackClient(
         api_key="test-key",
         api_secret="test-secret",
         lock_file="",
         timeout=0.1,
-        http=FakeHttpClient(),
+        http=fake_http,
     )
-    yield c
 
 
 @pytest.fixture

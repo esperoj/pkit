@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # The local server unwraps the worker proxy's ?url= value: routes are keyed
 # by the target URL's path.
 WB = ""
+# The same distribution the child processes resolve (the editable install
+# points at this repo), so `make bump` cannot leave the e2e suite behind.
+PKIT_VERSION = version("pkit")
 
 
 def run_pkit(
@@ -75,14 +79,14 @@ def test_version_flag_answers_from_the_dispatcher():
     proc = run_pkit("--version")
 
     assert proc.returncode == 0
-    assert proc.stdout.strip() == "pkit 0.0.1"
+    assert proc.stdout.strip() == f"pkit {PKIT_VERSION}"
 
 
 @pytest.mark.parametrize("tool", ["archive", "meta", "wayback"])
 def test_every_tool_entry_point_answers_help_and_version(tool):
-    version = run_pkit(tool, "--version")
-    assert version.returncode == 0
-    assert version.stdout.strip() == f"pkit {tool} 0.0.1"
+    version_proc = run_pkit(tool, "--version")
+    assert version_proc.returncode == 0
+    assert version_proc.stdout.strip() == f"pkit {tool} {PKIT_VERSION}"
 
     help_text = run_pkit(tool, "--help")
     assert help_text.returncode == 0
