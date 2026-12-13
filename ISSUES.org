@@ -807,3 +807,106 @@ Plan for this when v1
     Config is just =[meta] lang= / =worker_proxy=. Integration tests fake
     only the transport; unit tests pin frontmatter/JSON bytes, stdin,
     language precedence, and exit codes; e2e exercises a real pipe.
+* TODO Harden transport, archive concurrency/consistency, metadata plans, and archive-pack
+  Address edge-case bugs and polish items identified during codebase review.
+  Follow =AGENTS.md= strictly: no new dependencies, no speculative abstractions,
+  and verify everything with =make check= when finished.
+
+** Scope & Changes
+
+*** 1. =pkit/archive/__init__.py=: Preserve locations & flush on partial =add()=
+    - [ ] In =add()=, when re-registering an existing symlink whose entry is missing
+      =sha1= or =md5=, preserve existing =locations= instead of overwriting with
+      =ManifestEntry.of(...)= (which resets =locations=()=):
+      =ManifestEntry(sha256=hashes.sha256, size=size, sha1=hashes.sha1, md5=hashes.md5, locations=stored.locations if stored else ())=.
+    - [ ] Wrap the loop in =add()= with =try ... finally: flush(mpath, entries)=
+      (matching =copy()= and =get()=) so newly ingested CAS objects are not left
+      unrecorded if a later file fails.
+    - [ ] Add unit tests covering location preservation during re-registration
+      and partial-failure manifest flushing.
+
+*** 2. =pkit/archive/__init__.py=: Reuse =_Clients= in =_get_locations()= & add =cas_dir= to =find()=
+    - [ ] Pass =clients: _Clients= into =_get_locations()= and use =clients.pair()[0]=
+      instead of instantiating a new =WaybackClient()=.
+    - [ ] Add =cas_dir: str | Path | None = None= to =find()= and forward it to
+      =find_manifest(start, cas_dir=cas_dir, manifest_path=manifest_path)= for
+      consistency with every sibling SDK function.
+
+*** 3. =pkit/archive/__init__.py=: Narrow =locked(cas)= scope in =get()= and =copy()=
+    - [ ] Avoid holding =.lock= across slow network transfers so =batch-run --jobs 4=
+      can run =pkit archive get= concurrently.
+    - [ ] In =get()=: read initial manifest entries without holding =locked(cas)= for
+      the downloads; stage into =<cas>/tmp/<sha256>.part= (keeping =resume=True=
+      intact; use a per-part lock or safe atomic replace on =ingest= if two jobs
+      could ever target the same hash), then acquire =locked(cas)= only for the
+      =load -> register -> flush= manifest update.
+    - [ ] In =copy()=: perform =_copy_entries= / =_list_destination= / transfers
+      without pinning =.lock= for the entire upload duration, and acquire
+      =locked(cas)= around =load -> register -> flush= (including =finally= flush
+      on partial =wayback= batches) so concurrent manifest writers do not
+      clobber each other.
+
+*** 4. =pkit/archive/rclone.py=: Fix trailing-slash double slash in =_location()=
+    - [ ] Change =sep = "" if prefix.endswith(":") else "/"= to
+      =sep = "" if prefix.endswith((":", "/")) else "/"= (matching =selects()= in
+      =pkit/archive/remote.py=).
+    - [ ] Add a test for =list_remote("ia:x/")= / =_location("ia:x/", "v1.cbz")=.
+
+*** 5. =pkit/archive/remote.py=: Validate numeric timestamps in =split_wayback()=
+    - [ ] Require =timestamp.isdigit()= in =split_wayback()= so malformed URLs like
+      =wayback:https://web.archive.org/web/id_/https://host/a= raise =ValueError=.
+    - [ ] Add a unit test case in =tests/unit/test_archive_cas.py=.
+
+*** 6. =pkit/lib/http.py=: Wrap =HTTPException=, fix worker redirect auth, fix uppercase IDNA
+    - [ ] Wrap =(OSError, http.client.HTTPException)= (such as =IncompleteRead=)
+      when reading response bodies in =Response.read()= and =HttpClient.request()=
+      (when reading error bodies for =status_code >= 400=) into
+      =HttpError(str(exc), status_code=None)= so truncated responses map to
+      =TransientError= (exit 75) consistently across =meta=, =wayback=, and =archive=.
+    - [ ] In =HttpClient.request()= / =_hop_headers()=: check same-host
+      =Authorization= stripping against the *unwrapped* hop URLs (before
+      =resolve_url()=) so a cross-host upstream redirect does not retain
+      =Authorization= headers solely because both hops route through the same
+      =worker_proxy= host. Keep relative/same-host worker redirects working
+      (=test_request_redirect_keeps_authorization_on_worker_host=).
+    - [ ] In =_encode_url()=: fix IDNA encoding when =parts.netloc= has an
+      uppercase non-ASCII hostname (=parts.hostname= is lowercased by =urlsplit=,
+      so =netloc.replace(host, ...)= misses =EXÄMPLE.com=). Rebuild netloc
+      preserving userinfo and port.
+    - [ ] Add unit tests in =tests/unit/test_lib_http.py= for all three fixes.
+
+*** 7. =pkit/lib/config.py=: Guard against non-table TOML sections in =resolve()=
+    - [ ] In =resolve()=, check =isinstance(values, dict)= on =data.get(section, {})=;
+      raise =ValueError= if a user sets a section name to a scalar/list in
+      =config.toml= so CLI exits 2 instead of crashing with =AttributeError= (exit 1).
+    - [ ] Add a unit test in =tests/unit/test_lib_config.py=.
+
+*** 8. =pkit/meta/wikidata/plans.py= & =pkit/meta/markdown.py=: Language consistency & =_clean=
+    - [ ] Remove hardcoded =lang="en"= from proper-name fields in =VIDEO_PLAN=
+      (=directors= P57, =publishers= P272) and =SOUND_PLAN= (=performers= P175,
+      =publishers= P264) so they honor =view.lang= like =TEXT_PLAN= and
+      =SOFTWARE_PLAN=. Keep taxonomy fields (=lang=, =genres=, =platforms=,
+      =licenses=) as =lang="en"=. Add/update tests in =tests/integration/test_meta_fetch.py=.
+    - [ ] In =pkit/meta/markdown.py= =_clean()=, avoid treating =False= as =0=
+      (use =item == 0 and not isinstance(item, bool)= or explicit checks).
+
+*** 9. =scripts/archive-pack=: Split unit math, =--= / short flags, conditional =zip= check
+    - [ ] Match GNU =split -b= SI vs. IEC multipliers: suffixes ending in =[Bb]=
+      with a prefix (=KB=, =MB=, =GB=, =TB=, =PB=, =EB=, case-insensitive, without
+      =i=) are powers of =1000=; bare (=K=, =M=, ...) and =iB= (=KiB=, =MiB=, ...)
+      are powers of =1024=.
+    - [ ] Handle =--)= (end of options) properly in the argument loop and reject
+      unknown short options (=-*)=) with exit 2 instead of treating them as =path=.
+    - [ ] Only require =zip= (and =unzip= when verifying) when =is_dir -eq 1=.
+    - [ ] Add tests in =tests/unit/test_scripts.py= for SI vs. IEC split sizing,
+      unknown short flags, =--= separator, and passthrough without =zip= on PATH.
+
+*** 10. Minor test cleanups
+    - [ ] Remove the duplicate =test_version_comes_from_metadata= from
+      =tests/unit/test_pkit_cli.py= (already in =tests/unit/test_version.py=).
+    - [ ] Use full flag =--no-skip-first-archive= instead of abbreviated
+      =--no-skip-first= in =tests/unit/test_wayback_cli.py=.
+
+** Acceptance Criteria
+   - [ ] =make check= passes (=format-check=, =lint=, =typecheck=, =coverage=).
+   - [ ] All boundary rules in =tests/unit/test_boundaries.py= remain green.
