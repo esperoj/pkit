@@ -40,7 +40,7 @@ def split_wayback(location: str) -> tuple[str, str]:
     """Return (timestamp, original url) from a wayback capture location."""
     head, marker, original = location.removeprefix(WAYBACK).partition("id_/")
     timestamp = head.rsplit("/", 1)[-1]
-    if not marker or not original or not timestamp:
+    if not marker or not original or not timestamp.isdigit():
         raise ValueError(f"not a wayback capture url: {location}")
     return timestamp, original
 

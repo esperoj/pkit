@@ -39,7 +39,7 @@ def _location(prefix: str, relpath: str) -> str:
     relpath = relpath.lstrip("/")
     if not relpath:
         return prefix
-    sep = "" if prefix.endswith(":") else "/"
+    sep = "" if prefix.endswith((":", "/")) else "/"
     return f"{prefix}{sep}{relpath}"
 
 

@@ -109,8 +109,10 @@ class Response:
     and a urllib.error.HTTPError for any other status (it is response-like:
     .code/.headers/.read()), so callers see one shape. headers.get is
     case-insensitive; json() raises ValueError on non-JSON and empty
-    bodies; a body that ends before Content-Length raises IncompleteRead
-    instead of passing as a silent short read.
+    bodies; a body that ends before Content-Length, or a transport error
+    while reading, raises HttpError (status_code=None, so truncated
+    responses map to the transient exit code) instead of a silent short
+    read or a raw http.client exception.
     """
 
     def __init__(self, status_code: int, headers: email.message.Message, body: IO[bytes]) -> None:
@@ -141,12 +143,15 @@ class Response:
 
     def read(self, size: int = -1) -> bytes:
         """Read up to size bytes of the body (all of it when size is negative)."""
-        data = self._body.read() if size < 0 else self._body.read(size)
-        self._received += len(data)
-        if not data and self._length is not None and self._received < self._length:
-            # http.client returns a short read silently when the connection
-            # dies mid-body; a download must not finish quietly truncated.
-            raise http.client.IncompleteRead(data, self._length - self._received)
+        try:
+            data = self._body.read() if size < 0 else self._body.read(size)
+            self._received += len(data)
+            if not data and self._length is not None and self._received < self._length:
+                # http.client returns a short read silently when the connection
+                # dies mid-body; a download must not finish quietly truncated.
+                raise http.client.IncompleteRead(data, self._length - self._received)
+        except (OSError, http.client.HTTPException) as exc:
+            raise HttpError(str(exc)) from exc
         return data
 
     def close(self) -> None:
@@ -172,7 +177,15 @@ def _encode_url(url: str) -> str:
     netloc = parts.netloc
     host = parts.hostname
     if host and not host.isascii():
-        netloc = netloc.replace(host, host.encode("idna").decode("ascii"))
+        # parts.hostname is lowercased, so a plain replace() misses a
+        # mixed-case netloc ("EXÄMPLE.com"): rebuild it, keeping any
+        # userinfo and port around the IDNA form of the host.
+        userinfo, _, hostport = netloc.rpartition("@")
+        port = hostport.rsplit(":", 1)[-1] if ":" in hostport else ""
+        idna = host.encode("idna").decode("ascii")
+        netloc = f"{userinfo}@{idna}" if userinfo else idna
+        if port:
+            netloc = f"{netloc}:{port}"
     path = quote(parts.path, safe=_WIRE_SAFE)
     query = quote(parts.query, safe=_WIRE_SAFE)
     return urlunsplit((parts.scheme, netloc, path, query, parts.fragment))
@@ -250,10 +263,13 @@ class HttpClient:
         rewritten through resolve_url and redirects are followed manually:
         301/302/303 become GET without a body, 307/308 keep the method and
         body, and Authorization is dropped when a redirect leaves the
-        trusted hosts.
+        trusted hosts — decided on the unwrapped hop URLs, so a hop to
+        another origin drops it even when both wire URLs sit on the
+        worker proxy's host.
         """
         request_timeout = self.timeout if timeout is None else timeout
-        current = self.resolve_url(_with_params(url, params))
+        origin = _with_params(url, params)  # the hop URL before any rewriting
+        current = self.resolve_url(origin)
         body = urlencode(data).encode() if data else None
         hop_headers = dict(self._headers)
         if headers:
@@ -268,8 +284,10 @@ class HttpClient:
                 if response.status_code >= 400:
                     # Read and close before raising: the exception (and any
                     # chain it travels in) must not pin the socket open.
-                    text = response.text
-                    response.close()
+                    try:
+                        text = response.text
+                    finally:
+                        response.close()
                     raise HttpError(
                         f"HTTP {response.status_code}: {url}",
                         status_code=response.status_code,
@@ -278,11 +296,12 @@ class HttpClient:
                 return response
             # Intermediate bodies are never read; only the final one is.
             response.close()
+            hop = urljoin(origin, location)  # the next hop, still unwrapped
             target = self.resolve_url(urljoin(current, location))
             if response.status_code in (301, 302, 303):
                 hop_method, hop_body = "GET", None
-            hop_headers = self._hop_headers(hop_headers, current, target)
-            current = target
+            hop_headers = self._hop_headers(hop_headers, origin, hop)
+            origin, current = hop, target
         raise HttpError(f"too many redirects (max {MAX_REDIRECTS}) following {url}")
 
     def _send(
@@ -306,16 +325,17 @@ class HttpClient:
             raise HttpError(str(exc)) from exc
         return Response(raw.code, raw.headers, raw)
 
-    def _hop_headers(self, headers: dict[str, str], current: str, target: str) -> dict[str, str]:
+    def _hop_headers(self, headers: dict[str, str], origin: str, target: str) -> dict[str, str]:
         """Headers for the next hop: Authorization survives only same-host hops.
 
-        A worker-proxied hop stays on the proxy's own host after
-        resolve_url, so it passes unchanged; anything that leaves the
-        current host loses the header.
+        The hosts compared are the unwrapped hop URLs, so a redirect to
+        another origin host drops the header even when both wire requests
+        route through the worker proxy's own host; anything staying on
+        the current origin (or a relative hop) keeps it.
         """
-        current_host = urlsplit(current).hostname
+        origin_host = urlsplit(origin).hostname
         target_host = urlsplit(target).hostname
-        if not target_host or target_host == current_host:
+        if not target_host or target_host == origin_host:
             return headers
         hop = dict(headers)
         hop.pop("Authorization", None)
@@ -366,7 +386,9 @@ class HttpClient:
                 offset = 0
                 mode = "wb"
             self._stream(response, path, offset, mode, progress=progress)
-        except (OSError, http.client.HTTPException) as exc:
+        except OSError as exc:
+            # Response reads already raise HttpError; this is the local
+            # write side of the stream.
             if not resume:
                 path.unlink(missing_ok=True)
             raise HttpError(str(exc)) from exc

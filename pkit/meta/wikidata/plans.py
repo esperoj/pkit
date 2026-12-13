@@ -314,8 +314,8 @@ VIDEO_PLAN = WikidataPlan(
         "description": description(),
         "duration": _duration,
         "series": claims("P179"),
-        "directors": claims("P57", lang="en"),
-        "publishers": claims("P272", lang="en"),
+        "directors": claims("P57"),
+        "publishers": claims("P272"),
         "genres": claims("P136", lang="en"),
         "identifiers": ext_ids(
             P345="imdb",
@@ -340,8 +340,8 @@ SOUND_PLAN = WikidataPlan(
         "description": description(),
         "duration": _duration,
         "series": claims("P179"),
-        "performers": claims("P175", lang="en"),
-        "publishers": claims("P264", lang="en"),
+        "performers": claims("P175"),
+        "publishers": claims("P264"),
         "genres": claims("P136", lang="en"),
         "identifiers": ext_ids(
             P436="musicbrainz",

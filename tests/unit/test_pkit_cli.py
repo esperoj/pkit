@@ -13,11 +13,6 @@ from pkit.version import get_version
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_version_comes_from_metadata(monkeypatch) -> None:
-    monkeypatch.setattr("pkit.version.version", lambda name: "9.9.9")
-    assert get_version() == "9.9.9"
-
-
 def test_wayback_exports() -> None:
     from pkit import wayback
 

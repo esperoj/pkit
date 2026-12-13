@@ -130,6 +130,11 @@ HTTP ~Range~ from the partial file — a dropped connection or a Ctrl-C
 keeps the ~.part~ so the retry continues instead of restarting; a
 finished-but-wrong hash deletes the ~.part~ before the next candidate is
 tried. The verified object only then moves into ~<cas>/<aa>/<sha256>~.
+A 0-byte ~<sha256>.lock~ beside the ~.part~ serializes jobs fetching the
+same content — the manifest ~.lock~ stays free, so ~batch-run --jobs N~
+never serializes different downloads, and concurrent manifest writers
+never clobber each other (transfers run unlocked; only the
+load → register → flush cycle takes the ~.lock~).
 
 Progress is one compact line on stderr (~12.3MiB/20MiB 61% 2.5MiB/s~)
 whenever stderr is a terminal — pipes and logs stay clean, so there is no

@@ -60,6 +60,12 @@ class TestRcloneOps:
 
         assert rclone_backend.list_remote("ia:x")[0].location == "ia:x/loose.bin"
 
+    def test_list_joins_trailing_slash_prefix_once(self, rclone):
+        """/" prefixes join without a second slash: ia:x/ + manga/v1.cbz."""
+        rclone.rows = [_row({"SHA-1": SHA1}, "manga/v1.cbz")]
+
+        assert rclone_backend.list_remote("ia:x/")[0].location == "ia:x/manga/v1.cbz"
+
     def test_list_rejects_invalid_json(self, rclone):
         rclone.enqueue("not-json{")
         with pytest.raises(lib_rclone.RcloneError, match="invalid JSON"):

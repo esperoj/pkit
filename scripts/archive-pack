@@ -27,7 +27,9 @@
 #                       file) is an error
 #   -r, --recipient PUB age public key (repeatable)
 #   -p, --encrypt-pass  passphrase (age -p, interactive)
-#   -s, --split SIZE    chunk size (default: 1G, max 999 chunks)
+#   -s, --split SIZE    chunk size (default: 1G, max 999 chunks). SI units
+#                       (KB, MB, ...) are powers of 1000; bare and iB units
+#                       (K, KiB, ...) are powers of 1024, like GNU split -b
 #   -S, --no-split      never chunk
 #   -l, --level N       zip deflate level 0..9 (default: 9, highest)
 #   -V, --no-verify     skip the integrity checks (e.g. knowingly live trees)
@@ -47,8 +49,8 @@
 # absolute and never the parent chain; `.` and `..` resolve to the real
 # folder name. The output may not land inside the packed tree.
 #
-# Requires: zip, GNU coreutils; unzip when verifying; age when encrypting;
-# split when chunking.
+# Requires: zip when packing a folder; unzip when verifying a folder;
+# age when encrypting; split when chunking; GNU coreutils always.
 set -euo pipefail
 export LC_ALL=C
 shopt -s extglob
@@ -62,8 +64,8 @@ usage() { sed -e '1d' -e '/^[^#]/,$d' "$0" | sed 's/^# \{0,1\}//'; }
 
 output="" output_given=0 split_size="1G" level=9 passphrase=0 verify=1 path=""
 recipients=()
-# The word after a value-taking option is its value; the -- separator is a
-# missing value, not a value in its own right.
+# The word after a value-taking option is its value; a missing value and
+# the -- separator are not values. After --, every word is a path.
 while [ $# -gt 0 ]; do
         case $1 in
         -o | --output)
@@ -107,13 +109,24 @@ while [ $# -gt 0 ]; do
                 usage
                 exit 0
                 ;;
-        --*) die "unknown option: $1" ;;
+        --) # end of options: the rest is the path
+                shift
+                break
+                ;;
+        -[!-]* | --*)
+                die "unknown option: $1"
+                ;;
         *)
                 [ -z "$path" ] || die "unexpected argument: $1"
                 path=$1
                 shift
                 ;;
         esac
+done
+while [ $# -gt 0 ]; do
+        [ -z "$path" ] || die "unexpected argument: $1"
+        path=$1
+        shift
 done
 
 [ -n "$path" ] || {
@@ -192,7 +205,7 @@ for existing in "$output".part-*; do
         [ ! -e "$existing" ] || die "refusing to overwrite existing file: $existing"
 done
 
-need zip
+[ "$is_dir" -eq 0 ] || need zip
 [ "$verify" -eq 0 ] || [ "$is_dir" -eq 0 ] || need unzip
 [ "$encrypt" -eq 0 ] || need age
 [ -z "$split_size" ] || { need split; need stat; }
@@ -242,13 +255,22 @@ fi
 size=0
 if [ -n "$split_size" ]; then
         digits=${split_size%%[A-Za-z]*}
-        case $split_size in
-        *[Ee]*) mult=1152921504606846976 ;;
-        *[Pp]*) mult=1125899906842624 ;;
-        *[Tt]*) mult=1099511627776 ;;
-        *[Gg]*) mult=1073741824 ;;
-        *[Mm]*) mult=1048576 ;;
-        *[Kk]*) mult=1024 ;;
+        unit=${split_size#"$digits"}
+        case $unit in
+        # SI, like GNU split -b: prefixed units ending in B are decimal.
+        [Kk][Bb]) mult=1000 ;;
+        [Mm][Bb]) mult=1000000 ;;
+        [Gg][Bb]) mult=1000000000 ;;
+        [Tt][Bb]) mult=1000000000000 ;;
+        [Pp][Bb]) mult=1000000000000000 ;;
+        [Ee][Bb]) mult=1000000000000000000 ;;
+        # IEC: bare units and iB units are binary, like GNU split -b.
+        [Kk] | [Kk][Ii][Bb]) mult=1024 ;;
+        [Mm] | [Mm][Ii][Bb]) mult=1048576 ;;
+        [Gg] | [Gg][Ii][Bb]) mult=1073741824 ;;
+        [Tt] | [Tt][Ii][Bb]) mult=1099511627776 ;;
+        [Pp] | [Pp][Ii][Bb]) mult=1125899906842624 ;;
+        [Ee] | [Ee][Ii][Bb]) mult=1152921504606846976 ;;
         *) mult=1 ;;
         esac
         size=$(stat -c %s -- "$artifact_abs")

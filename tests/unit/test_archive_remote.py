@@ -270,8 +270,9 @@ class TestGet:
         assert obj.read_bytes() == PAYLOAD
         assert obj.stat().st_mode & 0o777 == 0o444
         assert (repo / "manga" / "v1.cbz").read_bytes() == PAYLOAD
-        # no .part is left behind by a completed restore
-        assert not list((repo / ".git" / "pkit-archive" / "tmp").glob("*"))
+        # no .part is left behind by a completed restore (only the 0-byte
+        # per-hash download lock may remain, so concurrent gets serialize)
+        assert not list((repo / ".git" / "pkit-archive" / "tmp").glob("*.part"))
 
     def test_a_tree_restores_every_link(self, repo, install_remote):
         (repo / "manga" / "v2.cbz").write_bytes(b"pandora2")
@@ -381,4 +382,71 @@ class TestVerifyConcurrency:
         assert [(check.location, check.status) for check in result.checks] == [
             ("local", "ok"),
             (LOCATION, "ok"),
+        ]
+
+    def test_get_downloads_while_the_manifest_lock_is_held(
+        self, repo, added, install_remote, monkeypatch
+    ):
+        """batch-run --jobs N: a get in flight never waits on another
+        writer's .lock for its transfer — only the final flush does."""
+        install_remote(remote="ia:x")
+        archive.copy(repo / "manga", "ia:x")
+        obj = cas_path(repo / ".git" / "pkit-archive", added.sha256)
+        obj.unlink()
+        lock = repo / ".git" / "pkit-archive" / ".lock"
+        lock.open("a").close()
+
+        held = threading.Event()
+        downloaded = threading.Event()
+        under_lock: list[bool] = []
+        real_fetch = archive.rclone_backend.fetch_location
+
+        def signalling_fetch(location, dest, *, timeout=None):
+            out = real_fetch(location, dest, timeout=timeout)
+            downloaded.set()  # the transfer finished, lock still held
+            return out
+
+        monkeypatch.setattr(archive.rclone_backend, "fetch_location", signalling_fetch)
+
+        def hold_lock():
+            with lock.open("a") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                held.set()
+                under_lock.append(downloaded.wait(timeout=5))
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+        keeper = threading.Thread(target=hold_lock, daemon=True)
+        keeper.start()
+        try:
+            held.wait(timeout=5)
+            (result,) = archive.get(repo / "manga" / "v1.cbz")
+        finally:
+            keeper.join(timeout=5)
+
+        assert under_lock == [True]  # the download ran while another writer held .lock
+        assert result.location == LOCATION
+        assert obj.read_bytes() == PAYLOAD
+
+    def test_copy_keeps_locations_registered_by_concurrent_writers(
+        self, repo, added, install_remote, monkeypatch
+    ):
+        """A writer landing mid-upload is not clobbered: registration
+        re-reads the manifest under the lock before flushing."""
+        monkeypatch.chdir(repo)
+        install_remote(remote="ia:x")
+        real_copy = archive.rclone_backend.copy_to_remote
+
+        def copy_with_a_concurrent_writer(prefix, root, entries, *, timeout=None):
+            landed = list(real_copy(prefix, root, entries, timeout=timeout))
+            _record_locations(repo, added.record_id, ["s3:elsewhere/v1.cbz"])
+            return iter(landed)
+
+        monkeypatch.setattr(archive.rclone_backend, "copy_to_remote", copy_with_a_concurrent_writer)
+
+        result = archive.copy(repo / "manga", "ia:x")
+
+        assert result.locations == (LOCATION,)
+        assert sorted(_entry(repo, added.record_id).locations) == [
+            "ia:x/v1.cbz",
+            "s3:elsewhere/v1.cbz",
         ]

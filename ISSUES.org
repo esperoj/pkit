@@ -509,7 +509,7 @@ Plan for this when v1
     eagerly import all three.
   - Tags: :cli: :perf: :python315:
 
-* TODO Update README.org philosophy, add Pragmatic value, and add AI Design Gate (and AGENTS.md)
+* DONE Update README.org philosophy, add Pragmatic value, and add AI Design Gate (and AGENTS.md)
   - Rewrite =README.org= to be shorter and enforce the toolkit's actual boundaries.
   - Add *Pragmatic (80/20)* explicitly to Section 1 alongside Personal, Small-Scale,
     Simplicity, Longevity, Frugal, and Automation-First.
@@ -537,8 +537,12 @@ Plan for this when v1
       SQLite tools? (5) Do tests prove real contracts/invariants rather than chasing
       artificial branch coverage?
   - Tags: :docs: :philosophy: :ai-gate:
+  - Done: README.org is the short engineering guide (values incl. *Pragmatic (80/20)*,
+    the Design Gate, the architecture diagram, the layering/boundaries table and
+    the 3-tier placement rule for bin//scripts//pkit/); root AGENTS.md mirrors
+    the gate so coding agents read it first.
 
-* TODO Trim supporting repo ceremony and remove 100% coverage straitjacket
+* DONE Trim supporting repo ceremony and remove 100% coverage straitjacket
   - Remove empty =requirements.txt=.
   - Update =Makefile=:
     - Remove =requirements.txt= generation and =-c requirements.txt= from =lock=, =upgrade=,
@@ -552,8 +556,12 @@ Plan for this when v1
     without forcing dead-branch mocks).
   - Update =docs/workflow.org= to match removal of =requirements.txt=.
   - Tags: :cleanup: :packaging: :ci:
+  - Done: no =requirements.txt= / =.devcontainer=; the =Makefile= compiles only
+    =requirements-dev.txt= and installs with pipx directly; =dependabot.yml=
+    keeps only =github-actions= + =pip=; coverage =branch/show_missing/skip_covered=
+    with no =fail_under=; =docs/workflow.org= documents the dev-lock-only layout.
 
-* TODO Unify error model, remove Closeable boilerplate, and centralize worker_proxy resolution
+* DONE Unify error model, remove Closeable boilerplate, and centralize worker_proxy resolution
   - Unify errors in =pkit/lib/= (new =pkit/lib/errors.py= or in =pkit/lib/__init__.py=):
     - Define =PkitError(Exception)= as the base for operational errors, and
       =TransientError(PkitError)= for retry-safe temporary failures.
@@ -587,8 +595,11 @@ Plan for this when v1
     =test_meta_load_url.py=, =test_meta_load_edges.py=) and remove tests that only asserted
     no-op =close()= behavior.
   - Tags: :lib: :errors: :config: :simplify:
+  - Done: =pkit/lib/errors.py= (=PkitError=/=TransientError=), =exit_code_for= in
+    =pkit/lib/cli.py=, =http_is_transient=/=http_is_auth=, =resolve_worker_proxy= in
+    =pkit/lib/config.py=; no =Closeable= anywhere (SQLite went away with meta's DB).
 
-* TODO Replace aria2c wrapper and Progress plumbing with stdlib HTTP Range resume and inline TTY progress
+* DONE Replace aria2c wrapper and Progress plumbing with stdlib HTTP Range resume and inline TTY progress
   - Delete =pkit/lib/aria2c.py= and =tests/unit/test_lib_aria2c.py=.
   - Remove =Progress= from =pkit/lib/__init__.py= and remove =format_progress=,
     =progress_reporter=, =end_progress= from =pkit/lib/cli.py= (and their tests in
@@ -619,8 +630,10 @@ Plan for this when v1
   - Rewrite =test_lib_http.py= download tests to cover =206= append, =200= fallback, =416=
     handling, partial file preservation on =resume=True=, and TTY stderr output.
   - Tags: :http: :resume: :frugal: :cleanup:
+  - Done: =lib/aria2c.py= is gone; =HttpClient.download= does =Range= resume
+    (206 append, 200 restart, 416 = complete) with an inline TTY-only progress line.
 
-* TODO Unify pkit wayback cdx and adopt shared error model in wayback
+* DONE Unify pkit wayback cdx and adopt shared error model in wayback
   - Update =pkit/wayback/client.py=:
     - Replace the 6-class error hierarchy (=InputError=, =AuthError=, =RateLimitError=,
       =JobTimeoutError=, =JobFailedError=) with shared semantics:
@@ -646,8 +659,10 @@ Plan for this when v1
     =tests/integration/test_save_flow.py= (including asserting =500= and transport drops map to
     =EXIT_TEMPFAIL= = 75).
   - Tags: :wayback: :cli: :errors:
+  - Done: one =pkit wayback cdx [URL] [--match-type ..] [--distinct] [--format tsv|csv|json]=
+    command; shared error model with =exit_code_for= (5xx and drops exit 75).
 
-* TODO Decouple archive from meta/SQLite using repo-local .pkit/manifest.json and clean backends
+* DONE Decouple archive from meta/SQLite using repo-local .pkit/manifest.json and clean backends
   - *Invariant*: =pkit/archive= must NEVER import =pkit.meta= or =sqlite3=. Update
     =tests/unit/test_boundaries.py= so =ALLOWED["archive"] = frozenset({"pkit.version",
     "pkit.lib", "pkit.wayback"})=.
@@ -704,8 +719,11 @@ Plan for this when v1
   - Update all archive unit/integration/e2e tests (=test_archive_*.py=,
     =test_archive_flow.py=, =test_cli_e2e.py=, =conftest.py=).
   - Tags: :archive: :preservation: :json: :resume: :refactor:
+  - Done: =pkit/archive/manifest.py= (flat JSON, flock + atomic flush), stateless
+    =rclone.py=/=wayback.py= backends, =<cas>/tmp/<sha256>.part= staging with
+    =resume=True=; boundaries test pins =archive -> {version, lib, wayback}=.
 
-* TODO Clean up pkit/meta: drop File, drop @record_model magic, fix load sync deletions, move gui to scripts/
+* DONE Clean up pkit/meta: drop File, drop @record_model magic, fix load sync deletions, move gui to scripts/
   - Keep the 5 domain tables (=persons=, =texts=, =text_authors=, =software=, =videos=,
     =sounds=). Do NOT add =url= to =texts= yet.
   - Remove =File= from =pkit/meta/models.py=, remove =0001_files.sql= from
@@ -738,8 +756,10 @@ Plan for this when v1
   - Update =test_meta_db.py=, =test_meta_cli.py=, =test_cli_e2e.py= (remove =File= and
     =Tableless= assertions, test deletion sync on repo load).
   - Tags: :meta: :models: :sqlite: :scripts: :cleanup:
+  - Done (superseded): the later stateless-meta refactor removed the database
+    entirely, so =File=, =@record_model=, migrations and =gui= all vanished with it.
 
-* TODO Simplify pkit/meta/source.py, load.py, and break wikidata circular import
+* DONE Simplify pkit/meta/source.py, load.py, and break wikidata circular import
   - Keep =wikidata= inside =pkit/meta/= and keep =Source= cleanly extensible for future
     internal sources (articles, websites, etc.).
   - Unify =pkit/meta/source.py= onto one data contract:
@@ -765,8 +785,10 @@ Plan for this when v1
   - Update =test_meta_load_edges.py=, =test_meta_load_url.py=, and =test_meta_extract.py=
     (=FakeSource= now returns =Fetched= directly).
   - Tags: :meta: :wikidata: :source: :refactor:
+  - Done (superseded): =source.py=/=load.py= were deleted by the stateless-meta
+    refactor; the wikidata cycle went with them (=client.py= returns records directly).
 
-* TODO Rewrite docs/*.org for redesigned APIs and run full check
+* DONE Rewrite docs/*.org for redesigned APIs and run full check
   - Update =docs/archive.org=: document =.pkit/manifest.json= (no SQLite, no =meta= sync,
     =cwd= discovery), stdlib =Range= resume (=<cas>/tmp/<sha256>.part= + inline TTY
     progress), removal of =cleanup= (documented as =rclone delete --min-age=35d
@@ -780,6 +802,8 @@ Plan for this when v1
   - Run =make check= (=format-check=, =lint=, =typecheck=, =coverage=) and verify all unit,
     integration, and e2e tests pass cleanly.
   - Tags: :docs: :verification:
+  - Done: all five guides document the redesigned APIs (manifest JSON, Range resume,
+    unified cdx, stateless fetch, scripts); =make check= green.
 * DONE Replace SQLite and JSON repo sync in pkit.meta with stateless Markdown+YAML emission
   - Align =pkit.meta= with the toolkit philosophy (zero DB sync overhead, plain-text 20-year longevity, external tools like =zk= own indexing/querying later; tasks stay in single-file Org outside =pkit=).
   - Keep =pkit.archive= (CAS + =.pkit/manifest.json=) and =pkit.wayback= intact.
@@ -807,7 +831,8 @@ Plan for this when v1
     Config is just =[meta] lang= / =worker_proxy=. Integration tests fake
     only the transport; unit tests pin frontmatter/JSON bytes, stdin,
     language precedence, and exit codes; e2e exercises a real pipe.
-* TODO Harden transport, archive concurrency/consistency, metadata plans, and archive-pack
+
+* DONE Harden transport, archive concurrency/consistency, metadata plans, and archive-pack
   Address edge-case bugs and polish items identified during codebase review.
   Follow =AGENTS.md= strictly: no new dependencies, no speculative abstractions,
   and verify everything with =make check= when finished.
@@ -815,98 +840,123 @@ Plan for this when v1
 ** Scope & Changes
 
 *** 1. =pkit/archive/__init__.py=: Preserve locations & flush on partial =add()=
-    - [ ] In =add()=, when re-registering an existing symlink whose entry is missing
+    - [X] In =add()=, when re-registering an existing symlink whose entry is missing
       =sha1= or =md5=, preserve existing =locations= instead of overwriting with
       =ManifestEntry.of(...)= (which resets =locations=()=):
       =ManifestEntry(sha256=hashes.sha256, size=size, sha1=hashes.sha1, md5=hashes.md5, locations=stored.locations if stored else ())=.
-    - [ ] Wrap the loop in =add()= with =try ... finally: flush(mpath, entries)=
+    - [X] Wrap the loop in =add()= with =try ... finally: flush(mpath, entries)=
       (matching =copy()= and =get()=) so newly ingested CAS objects are not left
       unrecorded if a later file fails.
-    - [ ] Add unit tests covering location preservation during re-registration
+    - [X] Add unit tests covering location preservation during re-registration
       and partial-failure manifest flushing.
 
 *** 2. =pkit/archive/__init__.py=: Reuse =_Clients= in =_get_locations()= & add =cas_dir= to =find()=
-    - [ ] Pass =clients: _Clients= into =_get_locations()= and use =clients.pair()[0]=
+    - [X] Pass =clients: _Clients= into =_get_locations()= and use =clients.pair()[0]=
       instead of instantiating a new =WaybackClient()=.
-    - [ ] Add =cas_dir: str | Path | None = None= to =find()= and forward it to
+    - [X] Add =cas_dir: str | Path | None = None= to =find()= and forward it to
       =find_manifest(start, cas_dir=cas_dir, manifest_path=manifest_path)= for
       consistency with every sibling SDK function.
 
 *** 3. =pkit/archive/__init__.py=: Narrow =locked(cas)= scope in =get()= and =copy()=
-    - [ ] Avoid holding =.lock= across slow network transfers so =batch-run --jobs 4=
+    - [X] Avoid holding =.lock= across slow network transfers so =batch-run --jobs 4=
       can run =pkit archive get= concurrently.
-    - [ ] In =get()=: read initial manifest entries without holding =locked(cas)= for
+    - [X] In =get()=: read initial manifest entries without holding =locked(cas)= for
       the downloads; stage into =<cas>/tmp/<sha256>.part= (keeping =resume=True=
       intact; use a per-part lock or safe atomic replace on =ingest= if two jobs
       could ever target the same hash), then acquire =locked(cas)= only for the
       =load -> register -> flush= manifest update.
-    - [ ] In =copy()=: perform =_copy_entries= / =_list_destination= / transfers
+    - [X] In =copy()=: perform =_copy_entries= / =_list_destination= / transfers
       without pinning =.lock= for the entire upload duration, and acquire
       =locked(cas)= around =load -> register -> flush= (including =finally= flush
       on partial =wayback= batches) so concurrent manifest writers do not
       clobber each other.
 
 *** 4. =pkit/archive/rclone.py=: Fix trailing-slash double slash in =_location()=
-    - [ ] Change =sep = "" if prefix.endswith(":") else "/"= to
+    - [X] Change =sep = "" if prefix.endswith(":") else "/"= to
       =sep = "" if prefix.endswith((":", "/")) else "/"= (matching =selects()= in
       =pkit/archive/remote.py=).
-    - [ ] Add a test for =list_remote("ia:x/")= / =_location("ia:x/", "v1.cbz")=.
+    - [X] Add a test for =list_remote("ia:x/")= / =_location("ia:x/", "v1.cbz")=.
 
 *** 5. =pkit/archive/remote.py=: Validate numeric timestamps in =split_wayback()=
-    - [ ] Require =timestamp.isdigit()= in =split_wayback()= so malformed URLs like
+    - [X] Require =timestamp.isdigit()= in =split_wayback()= so malformed URLs like
       =wayback:https://web.archive.org/web/id_/https://host/a= raise =ValueError=.
-    - [ ] Add a unit test case in =tests/unit/test_archive_cas.py=.
+    - [X] Add a unit test case in =tests/unit/test_archive_cas.py=.
 
 *** 6. =pkit/lib/http.py=: Wrap =HTTPException=, fix worker redirect auth, fix uppercase IDNA
-    - [ ] Wrap =(OSError, http.client.HTTPException)= (such as =IncompleteRead=)
+    - [X] Wrap =(OSError, http.client.HTTPException)= (such as =IncompleteRead=)
       when reading response bodies in =Response.read()= and =HttpClient.request()=
       (when reading error bodies for =status_code >= 400=) into
       =HttpError(str(exc), status_code=None)= so truncated responses map to
       =TransientError= (exit 75) consistently across =meta=, =wayback=, and =archive=.
-    - [ ] In =HttpClient.request()= / =_hop_headers()=: check same-host
+    - [X] In =HttpClient.request()= / =_hop_headers()=: check same-host
       =Authorization= stripping against the *unwrapped* hop URLs (before
       =resolve_url()=) so a cross-host upstream redirect does not retain
       =Authorization= headers solely because both hops route through the same
       =worker_proxy= host. Keep relative/same-host worker redirects working
       (=test_request_redirect_keeps_authorization_on_worker_host=).
-    - [ ] In =_encode_url()=: fix IDNA encoding when =parts.netloc= has an
+    - [X] In =_encode_url()=: fix IDNA encoding when =parts.netloc= has an
       uppercase non-ASCII hostname (=parts.hostname= is lowercased by =urlsplit=,
       so =netloc.replace(host, ...)= misses =EXÄMPLE.com=). Rebuild netloc
       preserving userinfo and port.
-    - [ ] Add unit tests in =tests/unit/test_lib_http.py= for all three fixes.
+    - [X] Add unit tests in =tests/unit/test_lib_http.py= for all three fixes.
 
 *** 7. =pkit/lib/config.py=: Guard against non-table TOML sections in =resolve()=
-    - [ ] In =resolve()=, check =isinstance(values, dict)= on =data.get(section, {})=;
+    - [X] In =resolve()=, check =isinstance(values, dict)= on =data.get(section, {})=;
       raise =ValueError= if a user sets a section name to a scalar/list in
       =config.toml= so CLI exits 2 instead of crashing with =AttributeError= (exit 1).
-    - [ ] Add a unit test in =tests/unit/test_lib_config.py=.
+    - [X] Add a unit test in =tests/unit/test_lib_config.py=.
 
 *** 8. =pkit/meta/wikidata/plans.py= & =pkit/meta/markdown.py=: Language consistency & =_clean=
-    - [ ] Remove hardcoded =lang="en"= from proper-name fields in =VIDEO_PLAN=
+    - [X] Remove hardcoded =lang="en"= from proper-name fields in =VIDEO_PLAN=
       (=directors= P57, =publishers= P272) and =SOUND_PLAN= (=performers= P175,
       =publishers= P264) so they honor =view.lang= like =TEXT_PLAN= and
       =SOFTWARE_PLAN=. Keep taxonomy fields (=lang=, =genres=, =platforms=,
       =licenses=) as =lang="en"=. Add/update tests in =tests/integration/test_meta_fetch.py=.
-    - [ ] In =pkit/meta/markdown.py= =_clean()=, avoid treating =False= as =0=
+    - [X] In =pkit/meta/markdown.py= =_clean()=, avoid treating =False= as =0=
       (use =item == 0 and not isinstance(item, bool)= or explicit checks).
 
 *** 9. =scripts/archive-pack=: Split unit math, =--= / short flags, conditional =zip= check
-    - [ ] Match GNU =split -b= SI vs. IEC multipliers: suffixes ending in =[Bb]=
+    - [X] Match GNU =split -b= SI vs. IEC multipliers: suffixes ending in =[Bb]=
       with a prefix (=KB=, =MB=, =GB=, =TB=, =PB=, =EB=, case-insensitive, without
       =i=) are powers of =1000=; bare (=K=, =M=, ...) and =iB= (=KiB=, =MiB=, ...)
       are powers of =1024=.
-    - [ ] Handle =--)= (end of options) properly in the argument loop and reject
+    - [X] Handle =--)= (end of options) properly in the argument loop and reject
       unknown short options (=-*)=) with exit 2 instead of treating them as =path=.
-    - [ ] Only require =zip= (and =unzip= when verifying) when =is_dir -eq 1=.
-    - [ ] Add tests in =tests/unit/test_scripts.py= for SI vs. IEC split sizing,
+    - [X] Only require =zip= (and =unzip= when verifying) when =is_dir -eq 1=.
+    - [X] Add tests in =tests/unit/test_scripts.py= for SI vs. IEC split sizing,
       unknown short flags, =--= separator, and passthrough without =zip= on PATH.
 
 *** 10. Minor test cleanups
-    - [ ] Remove the duplicate =test_version_comes_from_metadata= from
+    - [X] Remove the duplicate =test_version_comes_from_metadata= from
       =tests/unit/test_pkit_cli.py= (already in =tests/unit/test_version.py=).
-    - [ ] Use full flag =--no-skip-first-archive= instead of abbreviated
+    - [X] Use full flag =--no-skip-first-archive= instead of abbreviated
       =--no-skip-first= in =tests/unit/test_wayback_cli.py=.
 
 ** Acceptance Criteria
-   - [ ] =make check= passes (=format-check=, =lint=, =typecheck=, =coverage=).
-   - [ ] All boundary rules in =tests/unit/test_boundaries.py= remain green.
+   - [X] =make check= passes (=format-check=, =lint=, =typecheck=, =coverage=).
+   - [X] All boundary rules in =tests/unit/test_boundaries.py= remain green.
+
+  - Tags: :hardening: :transport: :archive: :meta: :scripts:
+  - Done: all ten sections landed. =add()= re-registration keeps recorded
+    locations (=replace(ManifestEntry.of(...), locations=kept)=) and flushes
+    in a =finally= so a mid-batch failure records everything ingested before
+    it; =find()= gained =cas_dir= and =_get_locations()= reuses the shared
+    =_Clients= pair; =get()=/=copy()= hold =.lock= only around the
+    load-register-flush cycle (a =flock()= helper in =manifest.py= backs both
+    the manifest lock and a 0-byte per-hash download lock in =<cas>/tmp/=, so
+    concurrent gets of the same hash serialize while different hashes — and
+    concurrent manifest writers — never do). =_location()= joins trailing
+    slash prefixes once; =split_wayback()= requires numeric timestamps.
+    =Response.read()= and the error-body path wrap =OSError=/=HTTPException=
+    into =HttpError(status_code=None)= (exit 75), and the auth policy now
+    compares the *unwrapped* hop URLs, so a cross-origin redirect through
+    the worker drops =Authorization= while relative/same-origin hops keep it;
+    =_encode_url()= rebuilds a mixed-case non-ASCII netloc (userinfo and port
+    preserved). =config.resolve()= rejects non-table sections with
+    =ValueError=. Video/Sound proper-name fields follow =view.lang=
+    (taxonomy stays English) and =markdown._clean()= no longer eats =False=.
+    =archive-pack= matches GNU =split -b= SI/IEC units, handles =--=, rejects
+    unknown short flags, and requires =zip= only for folders (plain-file
+    passthrough needs nothing). The duplicate version test is gone and the
+    wayback test uses the full flag. =make check= green (611 passed, 3 env
+    skips); boundaries stay green.

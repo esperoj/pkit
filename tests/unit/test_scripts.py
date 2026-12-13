@@ -175,6 +175,18 @@ class TestArchivePackArguments:
         assert result.returncode == 2
         assert "unknown option" in result.stderr
 
+    def test_unknown_short_option_fails_cleanly(self, tmp_path):
+        """A stray short flag is a usage error, never mistaken for the path."""
+        result = run_script("archive-pack", "-x", str(tmp_path))
+        assert result.returncode == 2
+        assert "unknown option: -x" in result.stderr
+
+    def test_dashdash_separates_the_path(self, tmp_path):
+        result = run_script("archive-pack", "--", str(tree(tmp_path)), cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "book.zip"
+        assert (tmp_path / "book.zip").is_file()
+
     def test_second_path_fails_cleanly(self, tmp_path):
         result = run_script("archive-pack", str(tmp_path), str(tmp_path))
         assert result.returncode == 2
@@ -238,6 +250,22 @@ class TestArchivePackArguments:
 
 
 class TestArchivePackDependencies:
+    def test_plain_file_passes_through_without_zip(self, tmp_path):
+        """A plain file needs no zip at all: only dirname/basename from
+        coreutils are on the PATH."""
+        note = tmp_path / "note.txt"
+        note.write_text("hello\n", encoding="utf-8")
+        result = run_script(
+            "archive-pack",
+            "-S",
+            "note.txt",
+            path=restricted_path(tmp_path, "dirname", "basename"),
+            cwd=tmp_path,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "note.txt"
+        assert note.read_text(encoding="utf-8") == "hello\n"
+
     def test_missing_zip_fails_cleanly(self, tmp_path):
         result = run_script(
             "archive-pack", str(tree(tmp_path)), path=restricted_path(tmp_path), cwd=tmp_path
@@ -486,6 +514,21 @@ class TestArchivePackOutput:
         assert result.stdout.splitlines() == [p.name for p in parts]
         assert source.is_file()  # the input is never modified or deleted
         assert b"".join(p.read_bytes() for p in parts) == source.read_bytes()
+
+    @pytest.mark.parametrize(
+        ("size", "chunks"),
+        [("1KB", 2), ("1K", 0), ("1KiB", 0)],
+    )
+    def test_split_units_match_gnu_split(self, tmp_path, size, chunks):
+        """SI units (KB) are powers of 1000; bare and iB units (K, KiB) are
+        powers of 1024 — one 1010-byte file crosses only the SI boundary."""
+        source = tmp_path / "note.bin"
+        source.write_bytes(b"x" * 1010)
+        result = run_script("archive-pack", "-s", size, str(source), cwd=tmp_path)
+        assert result.returncode == 0, result.stderr
+        assert len(list(tmp_path.glob("note.bin.part-*"))) == chunks
+        if chunks == 0:
+            assert source.read_bytes() == b"x" * 1010  # fits: untouched
 
     def test_level_flag_is_honoured(self, tmp_path):
         source = big_tree(tmp_path)

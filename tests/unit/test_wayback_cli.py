@@ -86,7 +86,7 @@ def test_save_flags_override_defaults(run_cli, patch_save_url):
         "--capture-outlinks",
         "--no-email",
         "--no-force-get",
-        "--no-skip-first",
+        "--no-skip-first-archive",
         "http://example.com",
     )
     code, _out, err = run_cli(main, args)

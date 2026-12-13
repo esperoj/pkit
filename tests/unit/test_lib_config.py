@@ -28,6 +28,14 @@ def test_resolve_casts_and_precedence(monkeypatch, default, env, file_value, exp
     assert resolved["value"] == expected
 
 
+@pytest.mark.parametrize("value", ["nope", ["a", "b"], 3])
+def test_resolve_rejects_non_table_sections(value):
+    """A section set to a scalar/list is a caller-fixable ValueError (exit 2),
+    not an AttributeError crash."""
+    with pytest.raises(ValueError, match=r"\[test_section\] must be a table"):
+        config.resolve({"test_section": value}, "test_section", {"value": "x"})
+
+
 def test_as_bool_spells_true_and_false():
     assert config.as_bool(" ON ")
     assert not config.as_bool("off")

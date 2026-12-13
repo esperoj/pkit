@@ -253,6 +253,19 @@ def test_split_wayback_rejects_non_capture():
         split_wayback("wayback:https://web.archive.org/web/https://host/a")
 
 
+@pytest.mark.parametrize(
+    "location",
+    [
+        "wayback:https://web.archive.org/web/id_/https://host/a",  # no timestamp at all
+        "wayback:https://web.archive.org/web/bogusid_/https://host/a",  # not numeric
+        "wayback:https://web.archive.org/web/2026-01-01id_/https://host/a",  # date, not a stamp
+    ],
+)
+def test_split_wayback_rejects_non_numeric_timestamps(location):
+    with pytest.raises(ValueError, match="not a wayback capture url"):
+        split_wayback(location)
+
+
 def test_merge_locations_unions_plain_locations():
     assert merge_locations(["ia:x", "s3:y"], ["s3:y", "gdrive:z"]) == [
         "gdrive:z",

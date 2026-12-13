@@ -125,6 +125,39 @@ def test_fetch_imports_wikidata_film(wikidata):
     assert film.i18n == {"en": {"title": "Ghost in the Shell", "description": "1995 animated film"}}
 
 
+def test_fetch_film_directors_and_publishers_follow_the_requested_lang(wikidata):
+    """Proper-name fields (directors, publishers) honor the fetch language
+    like Software's developers do; taxonomy fields stay English."""
+    labels = json.dumps(
+        {
+            "entities": {
+                "Q5287": {"id": "Q5287", "labels": {"en": {"value": "Japanese"}}},
+                "Q900010": {
+                    "id": "Q900010",
+                    "labels": {"en": {"value": "Mamoru Oshii"}, "vi": {"value": "Oshii Mamoru"}},
+                },
+                "Q900011": {
+                    "id": "Q900011",
+                    "labels": {
+                        "en": {"value": "Production I.G"},
+                        "vi": {"value": "I.G Production"},
+                    },
+                },
+                "Q900012": {"id": "Q900012", "labels": {"en": {"value": "science fiction"}}},
+            }
+        }
+    )
+    wikidata.enqueue(json={"entities": {"Q900001": film_entity()}})
+    wikidata.enqueue(text=labels)
+
+    film = fetch("wikidata:Q900001", lang="vi")
+
+    assert isinstance(film, Video)
+    assert film.directors == ["Oshii Mamoru"]
+    assert film.publishers == ["I.G Production"]
+    assert film.genres == ["science fiction"]  # taxonomy stays English
+
+
 def test_fetch_imports_wikidata_song(wikidata):
     labels = json.dumps(
         {
@@ -150,6 +183,35 @@ def test_fetch_imports_wikidata_song(wikidata):
     assert song.genres == ["rock"]
     assert "isrc:XX0000000000" in song.identifiers
     assert "musicbrainz:0b0c1b1a-2d3e-4f5a-6b7c-8d9e0f1a2b3c" in song.identifiers
+
+
+def test_fetch_song_performers_and_publishers_follow_the_requested_lang(wikidata):
+    """Like the film's directors: proper names follow the fetch language,
+    genres stay the English taxonomy."""
+    labels = json.dumps(
+        {
+            "entities": {
+                "Q900020": {
+                    "id": "Q900020",
+                    "labels": {"en": {"value": "TK"}, "vi": {"value": "TK Việt"}},
+                },
+                "Q900021": {
+                    "id": "Q900021",
+                    "labels": {"en": {"value": "Sony Music"}, "vi": {"value": "Nhạc Sony"}},
+                },
+                "Q900022": {"id": "Q900022", "labels": {"en": {"value": "rock"}}},
+            }
+        }
+    )
+    wikidata.enqueue(json={"entities": {"Q900002": song_entity()}})
+    wikidata.enqueue(text=labels)
+
+    song = fetch("wikidata:Q900002", lang="vi")
+
+    assert isinstance(song, Sound)
+    assert song.performers == ["TK Việt"]
+    assert song.publishers == ["Nhạc Sony"]
+    assert song.genres == ["rock"]
 
 
 def test_auto_chinese_work_uses_simplified_main_and_english_taxonomy(wikidata):

@@ -62,9 +62,13 @@ def resolve[T](data: dict[str, Any], section: str, defaults: dict[str, T]) -> di
     """Resolve a whole section: PKIT_<SECTION>_<KEY> > [section] key > default.
 
     The cast is inferred per key from the default's type, so one section can
-    mix Path, bool, int, float and str.
+    mix Path, bool, int, float and str. A section set to a scalar or a list
+    in the TOML file is a caller-fixable ValueError, not an AttributeError.
     """
     values = data.get(section, {})
+    if not isinstance(values, dict):
+        # not a TypeError: a hand-edited config is caller-fixable (exit 2)
+        raise ValueError(f"[{section}] must be a table in the config file")  # noqa: TRY004
     return {
         key: pick(
             f"PKIT_{section.upper()}_{key.upper()}",

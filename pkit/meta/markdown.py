@@ -60,13 +60,19 @@ def _key(value: str) -> str:
     return value
 
 
+def _is_empty(value: Any) -> bool:
+    """Drop-empty test: '', 0, [], {} and None are empty — booleans are
+    values, not numbers, so False survives."""
+    return not isinstance(value, bool) and value in ("", 0, [], {}, None)
+
+
 def _clean(value: Any) -> Any:
     """Drop empty fields and list entries; empty means '' / 0 / [] / {}."""
     if isinstance(value, Mapping):
         cleaned = {key: _clean(item) for key, item in value.items()}
-        return {key: item for key, item in cleaned.items() if item not in ("", 0, [], {})}
+        return {key: item for key, item in cleaned.items() if not _is_empty(item)}
     if isinstance(value, (list, tuple)):
-        return [cleaned for item in value if (cleaned := _clean(item)) not in ("", None, [], {})]
+        return [item for item in (_clean(entry) for entry in value) if not _is_empty(item)]
     return value
 
 

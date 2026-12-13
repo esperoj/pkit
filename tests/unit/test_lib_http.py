@@ -195,13 +195,23 @@ def test_request_percent_encodes_unicode_path(http_server):
     assert http_server.requests[-1]["path"] == "/caf%C3%A9/%E6%BC%A2"
 
 
-def test_request_idna_encodes_unicode_host():
-    """A non-ASCII host is IDNA-encoded, so the failure is the lookup (an
-    HttpError), not an unencodable request line."""
+@pytest.mark.parametrize("host", ["exämple", "EXÄMPLE"])
+def test_request_idna_encodes_unicode_host(host):
+    """A non-ASCII host is IDNA-encoded whatever its case, so the failure
+    is the lookup (an HttpError), not an unencodable request line."""
     with _client(timeout=1.0) as http, pytest.raises(HttpError) as exc:
-        http.request("GET", "http://exämple.invalid/thing")
+        http.request("GET", f"http://{host}.invalid/thing")
 
     assert exc.value.status_code is None
+
+
+def test_encode_url_rebuilds_a_mixed_case_idna_netloc():
+    """userinfo and port survive the rebuild around the IDNA host."""
+    from pkit.lib.http import _encode_url
+
+    assert _encode_url("http://user:pw@EXÄMPLE.invalid:8080/thing") == (
+        "http://user:pw@xn--exmple-cua.invalid:8080/thing"
+    )
 
 
 # --- URL rewriting: worker proxy --------------------------------------------
@@ -262,6 +272,37 @@ def test_request_redirect_keeps_authorization_on_worker_host(http_server):
 
     assert response.text == "ok"
     assert http_server.requests[-1]["headers"]["Authorization"] == "LOW key:secret"
+
+
+def test_request_redirect_keeps_authorization_on_same_origin_hop(http_server):
+    """A redirect staying on the origin host (even absolute) keeps the header."""
+    http_server.route("GET", "/red", status=302, headers={"Location": "https://a.com/thing"})
+    http_server.route("GET", "/thing", text="ok")
+
+    with _client(
+        worker_proxy=f"{http_server.url}/?url=", headers={"Authorization": "LOW key:secret"}
+    ) as http:
+        response = http.request("GET", "https://a.com/red")
+
+    assert response.text == "ok"
+    assert http_server.requests[-1]["headers"]["Authorization"] == "LOW key:secret"
+
+
+def test_request_redirect_drops_authorization_on_cross_host_hop(http_server):
+    """A redirect to another origin must lose the header even though both
+    wire requests sit on the worker proxy's host — the leak the unwrapped
+    hop comparison exists to close."""
+    http_server.route("GET", "/red", status=302, headers={"Location": "https://b.com/thing"})
+    http_server.route("GET", "/thing", text="ok")
+
+    with _client(
+        worker_proxy=f"{http_server.url}/?url=", headers={"Authorization": "LOW key:secret"}
+    ) as http:
+        response = http.request("GET", "https://a.com/red")
+
+    assert response.text == "ok"
+    assert http_server.requests[0]["headers"]["Authorization"] == "LOW key:secret"
+    assert "Authorization" not in http_server.requests[-1]["headers"]
 
 
 # --- URL rewriting: [http] config -------------------------------------------
@@ -419,6 +460,47 @@ def test_request_redirect_without_location_returns_response(http_server):
 
 
 # --- download failure cleanup ------------------------------------------------
+
+
+@pytest.fixture
+def dying_body():
+    """A body stream that fails on the first read, mid-transfer."""
+
+    class DyingBody(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            raise IncompleteRead(b"", 64)
+
+    return DyingBody()
+
+
+def test_response_read_maps_http_exceptions_to_transient(patch_transport, dying_body):
+    """A dying body raises HttpError with status_code=None: truncated
+    responses map to the transient exit code (75) in every caller."""
+
+    def handler(method, url, **kwargs):
+        return Response(200, email.message.Message(), dying_body)
+
+    with _client() as http, pytest.raises(HttpError) as exc:
+        patch_transport(http, handler)
+        http.request("GET", "https://example.com/thing").read()
+
+    assert exc.value.status_code is None
+
+
+def test_request_error_body_read_failure_is_transient_and_closed(patch_transport, dying_body):
+    """Reading a >=400 error body that dies mid-read maps to the transport
+    failure (status None -> exit 75), and the response is closed so the
+    socket is never pinned open by the raised chain."""
+
+    def handler(method, url, **kwargs):
+        return Response(500, email.message.Message(), dying_body)
+
+    with _client() as http, pytest.raises(HttpError) as exc:
+        patch_transport(http, handler)
+        http.request("GET", "https://example.com/thing")
+
+    assert exc.value.status_code is None
+    assert dying_body.closed
 
 
 def test_download_cleans_up_when_the_stream_dies(http_server, tmp_path):

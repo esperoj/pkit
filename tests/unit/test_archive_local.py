@@ -6,6 +6,7 @@ import pytest
 from pkit import archive
 from pkit.archive.cas import cas_path, hash_file
 from pkit.archive.errors import ArchiveError
+from pkit.archive.manifest import ManifestEntry, flush
 from pkit.archive.manifest import load as load_manifest
 
 PAYLOAD = b"pandora"
@@ -123,6 +124,60 @@ def test_add_reregisters_missing_entry(repo):
 
     assert result == archive.AddResult(added=0, relinked=0, skipped=0)
     assert manifest_entry(repo, hashes.sha256).sha256 == hashes.sha256
+
+
+def test_add_reregistration_keeps_recorded_locations(repo):
+    """A partial entry (hashes lost, locations kept) is rebuilt in place —
+    the remote locations survive re-registration."""
+    tree = repo / "manga"
+    hashes = hash_file(tree / "v1.cbz")
+    archive.add(tree)
+    mpath = repo / ".pkit" / "manifest.json"
+    entries = load_manifest(mpath)
+    entries[hashes.sha256] = ManifestEntry(sha256=hashes.sha256, locations=("ia:x/v1.cbz",))
+    flush(mpath, entries)
+
+    result = archive.add(tree)
+
+    assert result == archive.AddResult(added=0, relinked=0, skipped=0)
+    entry = manifest_entry(repo, hashes.sha256)
+    assert entry.sha1 == hashes.sha1
+    assert entry.md5 == hashes.md5
+    assert entry.locations == ("ia:x/v1.cbz",)
+
+
+def test_add_flushes_partial_batch_on_failure(repo, monkeypatch):
+    """A file failing mid-batch still records everything ingested before it."""
+    tree = repo / "manga"
+    (tree / "v2.cbz").write_bytes(b"second")
+    real_ingest = archive.ingest
+    failed: list[str] = []
+
+    def failing_ingest(source, cas_dir, hashes):
+        if source.name == "v2.cbz" and not failed:
+            failed.append(source.name)
+            raise OSError("disk on fire")
+        return real_ingest(source, cas_dir, hashes)
+
+    monkeypatch.setattr(archive, "ingest", failing_ingest)
+
+    with pytest.raises(OSError, match="disk on fire"):
+        archive.add(tree)
+    assert len(load_manifest(repo / ".pkit" / "manifest.json")) == 1  # v1 got recorded
+
+    assert archive.add(tree).added == 1  # the retry completes the batch
+    assert len(load_manifest(repo / ".pkit" / "manifest.json")) == 2
+
+
+def test_find_accepts_explicit_cas_dir(repo, tmp_path, monkeypatch):
+    """find() forwards cas_dir like every sibling SDK call: the whole
+    manifest is readable from outside any repo."""
+    archive.add(repo / "manga")
+    monkeypatch.chdir(tmp_path.parent)  # outside every repo: no .git above
+
+    with pytest.raises(ValueError, match="no .git directory above"):
+        archive.find()
+    assert len(archive.find(cas_dir=repo / ".git" / "pkit-archive")) == 1
 
 
 def test_add_refuses_cas_directory(repo):

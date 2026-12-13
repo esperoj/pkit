@@ -33,6 +33,7 @@ __all__ = [
     "MANIFEST_DIRNAME",
     "ManifestEntry",
     "find_manifest",
+    "flock",
     "flush",
     "load",
     "locked",
@@ -143,20 +144,32 @@ def flush(path: Path, entries: Mapping[str, ManifestEntry]) -> None:
 
 
 @contextmanager
-def locked(cas: Path) -> Generator[None]:
-    """Hold the manifest write lock (<cas>/.lock) for one read-modify-write.
+def flock(path: Path) -> Generator[None]:
+    """Hold an exclusive flock on one lock file for the wrapped block.
 
-    Mutating operations hold it for their whole cycle; read-only ones
-    never take it, so sweeps under GNU parallel never serialize.
+    The lock file is created on first use and never removed: a stable
+    inode means no create/unlink race can ever hand two callers the same
+    lock at once.
     """
-    lock = cas / ".lock"
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    with lock.open("a", encoding="utf-8") as handle:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def locked(cas: Path) -> Generator[None]:
+    """Hold the manifest write lock (<cas>/.lock) for one read-modify-write.
+
+    Mutating operations hold it for the read-modify-write only — never
+    across transfers — so sweeps under GNU parallel never serialize;
+    read-only ones never take it at all.
+    """
+    with flock(cas / ".lock"):
+        yield
 
 
 def register(entries: dict[str, ManifestEntry], sha256: str, locations) -> ManifestEntry:
