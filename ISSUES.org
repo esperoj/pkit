@@ -780,7 +780,7 @@ Plan for this when v1
   - Run =make check= (=format-check=, =lint=, =typecheck=, =coverage=) and verify all unit,
     integration, and e2e tests pass cleanly.
   - Tags: :docs: :verification:
-* TODO Replace SQLite and JSON repo sync in pkit.meta with stateless Markdown+YAML emission
+* DONE Replace SQLite and JSON repo sync in pkit.meta with stateless Markdown+YAML emission
   - Align =pkit.meta= with the toolkit philosophy (zero DB sync overhead, plain-text 20-year longevity, external tools like =zk= own indexing/querying later; tasks stay in single-file Org outside =pkit=).
   - Keep =pkit.archive= (CAS + =.pkit/manifest.json=) and =pkit.wayback= intact.
   - Remove SQLite and repo-sync machinery:
@@ -796,3 +796,14 @@ Plan for this when v1
     - Preserve shared error exit codes (=ValueError= -> 2, =TransientError= -> 75, =PkitError= -> 1).
   - Update =README.org=, =AGENTS.md=, =docs/meta.org=, =docs/scripts.org=, =tests/unit/test_boundaries.py=, and replace obsolete DB/migration/GUI tests with stateless Markdown+YAML and =--json= contract tests; verify with =make check=.
   - Tags: :meta: :sqlite: :markdown: :refactor: :simplify:
+  - Done: the SQLite/repo-sync layer is gone (=lib/sql.py=, =lib/sqlite.py=,
+    =meta/{db,dump,serialize,load,source}.py=, =meta/migrations/=,
+    =scripts/meta-gui=). =pkit meta fetch [SOURCE] [--lang auto|en|vi|zh]
+    [--json]= reads a QID/URL or stdin and prints YAML frontmatter or JSON;
+    =pkit/meta/markdown.py= is a stdlib emit-only writer (empty fields
+    omitted, unsafe scalars quoted). The five models are plain frozen
+    dataclasses and =Text.authors= is a flat name list. =WikidataClient=
+    returns a record directly — no =Source= protocol, no child records.
+    Config is just =[meta] lang= / =worker_proxy=. Integration tests fake
+    only the transport; unit tests pin frontmatter/JSON bytes, stdin,
+    language precedence, and exit codes; e2e exercises a real pipe.

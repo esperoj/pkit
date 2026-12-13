@@ -1,1 +1,1 @@
-"""Record database: sqlite tables, JSON serialization, repo sync."""
+"""Stateless external metadata: fetch one item, render Markdown/YAML or JSON."""

@@ -1,4 +1,10 @@
-"""WikidataSource: fetch entities via wbgetentities, batch-resolve labels."""
+"""Wikidata client: fetch entities via wbgetentities, batch-resolve labels.
+
+One call decodes the entity once and returns the finished record shape:
+no child records, no persistence. Referenced item labels are warmed in one
+batched request, so extracted names are the same display language as the
+title.
+"""
 
 import re
 from collections.abc import Sequence
@@ -10,7 +16,6 @@ from pkit.lib import config
 from pkit.lib.http import HttpClient, global_worker_proxy
 from pkit.meta import config as meta_config
 from pkit.meta.models import Record
-from pkit.meta.source import Fetched
 from pkit.meta.wikidata.extract import (
     EntityView,
     entity_lang_code,
@@ -18,10 +23,10 @@ from pkit.meta.wikidata.extract import (
     text_map,
 )
 from pkit.meta.wikidata.language import LANG_QIDS, choose_lang, detect_orig_lang
-from pkit.meta.wikidata.plans import PLANS, WikidataPlan
+from pkit.meta.wikidata.plans import PLANS
 from pkit.version import get_version
 
-__all__ = ["API_URL", "WikidataSource"]
+__all__ = ["API_URL", "WikidataClient", "parse_qid"]
 
 API_URL = "https://www.wikidata.org/w/api.php"
 _BATCH_SIZE = 50
@@ -30,11 +35,12 @@ _QID_RE = re.compile(r"^Q[1-9]\d*$")
 _QID_PATH_RE = re.compile(r"(?:^|/)(Q[1-9]\d*)(?:\.json)?$", re.IGNORECASE)
 
 
-def _parse_qid(url: str) -> str | None:
-    if url.startswith("wikidata:"):
-        qid = url.removeprefix("wikidata:").strip().upper()
+def parse_qid(value: str) -> str | None:
+    """The item id in ``wikidata:Q42`` or a Wikidata URL, else None."""
+    if value.startswith("wikidata:"):
+        qid = value.removeprefix("wikidata:").strip().upper()
         return qid if _QID_RE.match(qid) else None
-    parsed = urlparse(url)
+    parsed = urlparse(value)
     if parsed.scheme not in {"http", "https"}:
         return None
     host = (parsed.hostname or "").lower()
@@ -48,34 +54,12 @@ def _parse_qid(url: str) -> str | None:
     return match.group(1).upper() if match else None
 
 
-def select_plan(
-    plans: Sequence[WikidataPlan],
-    item: EntityView,
-    expected: type[Record] | None = None,
-) -> WikidataPlan | None:
-    """The plan for one item: first when() match, or the expected model's plan.
-
-    With expected set, a matching plan of that model wins over other matches;
-    when nothing matches at all the expected model's plan is still returned
-    (the caller asked for that shape), else None.
-    """
-    matched = [plan for plan in plans if plan.when(item)]
-    if expected is not None:
-        for plan in (*matched, *plans):
-            if plan.model is expected:
-                return plan
-    return matched[0] if matched else None
-
-
-class WikidataSource:
+class WikidataClient:
     """Fetch Wikidata items via wbgetentities and batch-resolve referenced labels.
 
     Each request owns its connection; there is nothing to close. fetch()
-    decodes the entity once and returns a Fetched — model, canonical key,
-    field values and child keys — so pkit.meta.load never re-shapes it.
+    decodes the entity once and returns the matching record model.
     """
-
-    name: str = "wikidata"
 
     def __init__(
         self,
@@ -104,9 +88,6 @@ class WikidataSource:
                 ),
             )
         return self._http
-
-    def match(self, url: str) -> str | None:
-        return _parse_qid(url)
 
     def _wbgetentities(self, ids: Sequence[str], *, props: str) -> dict[str, dict[str, Any]]:
         result: dict[str, dict[str, Any]] = {}
@@ -185,20 +166,19 @@ class WikidataSource:
                 codes.append(code)
         return codes
 
-    def fetch(
-        self,
-        key: str,
-        *,
-        expected: type[Record] | None = None,
-        lang: str = "auto",
-    ) -> Fetched | None:
+    def fetch(self, key: str, *, lang: str = "auto") -> Record:
+        """Fetch one item by QID and return its record.
+
+        ValueError covers the caller-fixable cases: a missing item or a
+        shape no plan handles.
+        """
         entity = self._get_entity(key)
         if entity is None:
-            return None
+            raise ValueError(f"wikidata item {key!r} not found")
         probe = EntityView(entity, self._labels)
-        selected = select_plan(PLANS, probe, expected)
+        selected = next((plan for plan in PLANS if plan.when(probe)), None)
         if selected is None:
-            return Fetched()
+            raise ValueError(f"unsupported wikidata item {key!r}")
 
         rule = selected.language
         orig_lang = detect_orig_lang(rule, entity, resolve_codes=self._resolve_lang_codes)
@@ -208,8 +188,7 @@ class WikidataSource:
         )
         view = EntityView(entity, self._labels, lang=chosen_lang, orig_lang=orig_lang)
         values = {name: extractor(view) for name, extractor in selected.fields.items()}
-        links = {
-            name: (ref.model, list(ref.extract(view) or ())) for name, ref in selected.links.items()
-        }
-        canon_key = str(selected.key(view) if selected.key is not None else key) or key
-        return Fetched(model=selected.model, key=canon_key, fields=values, links=links)
+        canon_key = str(view.raw.get("id") or key)
+        identifiers = [str(item) for item in values.get("identifiers") or () if item]
+        values["identifiers"] = list(dict.fromkeys([f"wikidata:{canon_key}", *identifiers]))
+        return selected.model(**values)

@@ -37,7 +37,7 @@ retry), stdout stays data, and reads never contend with writes.
 
 *Longevity.* Stable Python features, mature libraries, obvious boundaries,
 easy deletion. Avoid: trendy deps, over-clever typing, internal DSLs.
-Data stays readable in 20 years with plain POSIX/git/JSON/SQLite tools.
+Data stays readable in 20 years with plain POSIX/git/JSON/Markdown tools.
 
 *Scope discipline.* A helper that generalizes beyond pkit belongs to the
 system layer, not this project. ~batch-run~ graduated to ~system~'s ~bin~
@@ -60,7 +60,7 @@ Gate checklist, in order:
 3. Can it be pure functions + plain data instead of class hierarchies,
    decorators, or new exception trees?
 4. Will the data stay readable in 20 years with plain POSIX/git/JSON/
-   SQLite tools?
+   Markdown tools?
 5. Do the tests prove real contracts/invariants rather than chasing
    artificial branch coverage?
 
@@ -78,15 +78,11 @@ pkit/
 │   ├── errors.py        # PkitError, TransientError: the shared error model
 │   ├── http.py          # HttpClient: transport, HttpError, Range resume, TTY progress
 │   ├── rclone.py        # rclone wrapper: run, exit-code mapping, lsjson
-│   ├── shell.py         # run external commands
-│   ├── sql.py           # SQL builders: quoting, placeholders, filters, sorts, upserts
-│   └── sqlite.py        # connect, migrations, the Database base class
+│   └── shell.py         # run external commands
 ├── meta/
-│   ├── cli.py           # dump / load / migrate / validate / find
-│   ├── config.py, db.py, models.py, serialize.py
-│   ├── dump.py, load.py, source.py
-│   ├── wikidata/        # extract.py (primitives+decode), language.py, plans.py, client.py
-│   └── migrations/      # one table per .sql file
+│   ├── cli.py           # fetch: Markdown + YAML frontmatter (or --json)
+│   ├── config.py, fetch.py, markdown.py, models.py
+│   └── wikidata/        # extract.py (primitives+decode), language.py, plans.py, client.py
 ├── archive/
 │   ├── cli.py           # add/fix/copy/match/verify/find/drop/get/forget/...
 │   ├── manifest.py      # .pkit/manifest.json: the repo-local location log
@@ -98,7 +94,6 @@ pkit/
 docs/                    # practical guides: meta, archive, wayback, workflow, scripts
 scripts/                 # project workflow helpers, outside the package
 ├── archive-pack
-├── meta-gui
 └── batch-run
 #+end_src
 
@@ -114,7 +109,7 @@ One package, four independently liftable parts — checked by
 #+begin_src text
 lib       (kernel; imports stdlib + pkit.version only)
 wayback   (standalone SDK; imports lib)
-meta      (records data layer; imports lib)
+meta      (stateless metadata fetcher/formatter; imports lib)
 archive   (CAS + manifest; imports lib and wayback only — never meta, never sqlite3)
 #+end_src
 
@@ -128,12 +123,12 @@ with ~pkit.lib~ beneath it.
 
 | Rule                          |                                                                        |
 |-------------------------------+------------------------------------------------------------------------|
-| SDK modules (~client.py~, ~db.py~) | Must NOT print, or know stdout/stderr/exit codes                 |
+| SDK modules (~client.py~, ~fetch.py~) | Must NOT print, or know stdout/stderr/exit codes           |
 | ~lib/*~                       | Tool-agnostic only; general wrappers (~rclone~) live beside it; scripts may import ~pkit.lib~ directly |
 | External-tool wrappers        | ~lib/rclone.py~ wraps the CLI; ~archive/rclone.py~ only adapts rows/Hashes onto them |
 | Wikidata                       | Stays in ~pkit.meta~: it maps onto record models, so it is not a lib wrapper |
 | URL rewriting                 | ~lib/http.py~ owns the global ~worker_proxy~; tool hosts (a Wayback mirror) stay in the tool's client |
-| Optional dependencies          | None. ~datasette~ is an external command found on ~PATH~ for ~scripts/meta-gui~, never imported |
+| Optional dependencies          | None. Every tool is stdlib-only; external commands (~rclone~, ~zip~, ~age~) are never imported |
 | Error model                   | stdlib ~ValueError~/~OSError~ for caller-fixable problems, ~PkitError~/~TransientError~ (shared) for operational ones; no per-tool taxonomies |
 | Version                       | Lives in ~pyproject.toml~; ~pkit.version.get_version()~ reads the installed metadata |
 | Version bumps                 | Via ~make bump VERSION=x.y.z~ / ~make release VERSION=x.y.z~; never by hand |
@@ -143,7 +138,7 @@ with ~pkit.lib~ beneath it.
 | Tier            | What lives there                                              |
 |-----------------+---------------------------------------------------------------|
 | system ~bin/~   | generic wrappers useful outside pkit (~batch-run~ lives there now) |
-| ~scripts/~      | thin glue combining pkit with external commands (~archive-pack~, ~meta-gui~) |
+| ~scripts/~      | thin glue combining pkit with external commands (~archive-pack~) |
 | ~pkit/<tool>~   | state, invariants, protocols, or complex parsing              |
 
 ** SDK layer (library-only)
@@ -151,8 +146,8 @@ with ~pkit.lib~ beneath it.
 Success returns frozen dataclasses; failure raises the shared error
 types. HTTP via ~pkit.lib.http.HttpClient~; external commands via
 ~pkit.lib.shell.run~; rclone via ~pkit.lib.rclone~. Stateless helpers are
-plain functions or classes with no ~close()~ — only real OS handles
-(~pkit.lib.sqlite.Database~) are context managers.
+plain functions or classes with no ~close()~; only real OS handles are
+context managers.
 
 ** CLI layer (thin)
 
@@ -194,9 +189,9 @@ non-obvious abbreviations, cute names, generic names (~manager~, ~handler~).
 * 5. Dependencies
 
 stdlib first; pkit has zero runtime dependencies and zero optional extras.
-~scripts/meta-gui~ shells out to a ~datasette~ binary found on ~PATH~; it is
-installed and updated outside pkit. A dependency is accepted only if it
-removes significant code *and* is stable. Packaging stays in the pip family:
+External commands (~rclone~, ~zip~, ~age~) are found on ~PATH~ and updated
+outside pkit. A dependency is accepted only if it removes significant code
+*and* is stable. Packaging stays in the pip family:
 ~venv~ + ~pip~ + ~pip-tools~ + ~pipx~ (see [[file:docs/workflow.org][docs/workflow.org]]).
 
 * 6. Testing
@@ -204,8 +199,8 @@ removes significant code *and* is stable. Packaging stays in the pip family:
 pytest (parallel by default through ~pytest-xdist~: ~make test~ runs
 ~-n auto~, ~PYARGS="-n0"~ goes serial), fakes only at boundaries pkit does not
 own: the network transport (~FakeHttpClient~ in ~tests/conftest.py~), the
-rclone binary, the archive remote operations. sqlite, the manifest, the CAS
-and the filesystem are always real. CLI tests call ~main([...])~ directly via
+rclone binary, the archive remote operations. The manifest, the CAS and the
+filesystem are always real. CLI tests call ~main([...])~ directly via
 the ~run_cli~ fixture; ~tests/integration~ runs the full flows in-process;
 ~tests/e2e~ runs the shipped entry points as real processes (argv, pipes,
 exit codes, the process boundary).

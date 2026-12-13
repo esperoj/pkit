@@ -24,7 +24,7 @@ sorted keys, no timestamps:
 }
 #+end_src
 
-No SQLite, no sync with ~pkit.meta~: it is discovered by walking up from the
+No SQLite, no coupling to ~pkit.meta~: it is discovered by walking up from the
 target path (or the current directory when no path is given) to the nearest
 ~.git~ directory. Read-only commands (~find~, ~verify~, ~fix~) read it without
 any lock — safe under GNU parallel. Mutating commands (~add~, ~copy~,

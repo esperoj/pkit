@@ -1,8 +1,8 @@
 """Pure Wikidata decoding: claims, datavalues, times, and label lookups.
 
 Everything here turns one fetched Wikidata entity into plain field values
-(strings, string lists, extra dicts). The tag/text primitives at the
-bottom (normalize_lang, matches_lang, pick_text, text_map, ...) are the
+(strings, string lists, nested i18n mappings). The tag/text primitives at
+the bottom (normalize_lang, matches_lang, pick_text, text_map, ...) are the
 shared leaf vocabulary: language.py imports them from here at module
 top-level, so the dependency runs one way only. Language policy — tag
 matching, fallback order, titles and i18n — lives in language.py.

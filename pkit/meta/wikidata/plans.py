@@ -1,17 +1,17 @@
-"""Declarative import plans: one plan per record model.
+"""Declarative fetch plans: one plan per record model.
 
 Adding a type means adding its class, kind mapping, language rule, and
 plan here — nothing else. QIDs and PIDs are Wikidata's own, so plans stay
 data.
 
 One QID -> kind table per plan is the single source of truth: `when`
-matches its keys, `kind` reads its values. Directors and performers stay
-plain strings by design — Person links are a Text-only feature (the
-author is the one relationship worth its own table).
+matches its keys, `kind` reads its values. Authors, directors, performers,
+and developers stay plain names in the emitted note; there are no child
+records.
 """
 
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from pkit.meta.models import Person, Record, Software, Sound, Text, Video
@@ -22,7 +22,6 @@ from pkit.meta.wikidata.extract import (
     ext_ids,
     has_claim,
     has_class,
-    item_ids,
     kind_of,
 )
 from pkit.meta.wikidata.language import LanguageRule, description
@@ -56,28 +55,18 @@ def first(*extractors: Callable[[EntityView], Any]) -> Callable[[EntityView], An
     return _extract
 
 
-@dataclass(frozen=True)
-class LinkRef:
-    """Declarative reference from a link field to child remote item keys."""
-
-    extract: Callable[[EntityView], Sequence[str]]
-    model: type[Record] | None = None
-
-
 @dataclass(frozen=True, kw_only=True)
 class WikidataPlan:
     """One item shape: the model, when it applies, and how to extract it.
 
-    fields maps record field names to extractors; links maps link fields
-    to their child keys (and child model); key resolves the canonical
-    entity id; language drives detection and display-text policy.
+    fields maps record field names to extractors; language drives detection
+    and display-text policy. The canonical source key always comes from the
+    entity itself.
     """
 
     model: type[Record]
     when: Callable[[EntityView], bool]
     fields: Mapping[str, Callable[[EntityView], Any]]
-    links: Mapping[str, LinkRef] = field(default_factory=dict)
-    key: Callable[[EntityView], str] | None = None
     language: LanguageRule
 
 
@@ -204,11 +193,6 @@ def _software_kind(view: EntityView) -> str:
     return kind_of(SOFTWARE_KINDS, default="software")(view)
 
 
-def _entity_id(view: EntityView) -> str:
-    """The canonical item id (after Wikidata redirect resolution)."""
-    return str(view.raw.get("id") or "")
-
-
 def _duration(view: EntityView) -> int:
     """P2047 duration as whole seconds (0 when absent or not a number)."""
     value = claim("P2047")(view)
@@ -221,7 +205,6 @@ def _duration(view: EntityView) -> int:
 PERSON_PLAN = WikidataPlan(
     model=Person,
     when=has_class("Q5"),
-    key=_entity_id,
     language=PERSON_LANGUAGE,
     fields={
         "name": PERSON_LANGUAGE.title,
@@ -238,7 +221,7 @@ PERSON_PLAN = WikidataPlan(
             P496="orcid",
             P648="openlibrary",
         ),
-        "extra": PERSON_LANGUAGE.i18n,
+        "i18n": PERSON_LANGUAGE.i18n,
     },
 )
 
@@ -249,7 +232,6 @@ SOFTWARE_PLAN = WikidataPlan(
     when=lambda view: (
         has_class(*SOFTWARE_KINDS)(view) or has_claim(*_GAME_ID_PROPS, *_SOFTWARE_PROPS)(view)
     ),
-    key=_entity_id,
     language=SOFTWARE_LANGUAGE,
     fields={
         "title": SOFTWARE_LANGUAGE.title,
@@ -283,16 +265,15 @@ SOFTWARE_PLAN = WikidataPlan(
             P4763="crates",
             P2209="sourceforge",
         ),
-        "extra": SOFTWARE_LANGUAGE.i18n,
+        "i18n": SOFTWARE_LANGUAGE.i18n,
     },
 )
 
-TEXT_LANGUAGE = _work_language("P179", "P123", "P136", "P407")
+TEXT_LANGUAGE = _work_language("P179", "P123", "P136", "P407", "P50")
 
 TEXT_PLAN = WikidataPlan(
     model=Text,
     when=lambda view: has_class(*TEXT_KINDS)(view) or has_claim(*_TEXT_ID_PROPS)(view),
-    key=_entity_id,
     language=TEXT_LANGUAGE,
     fields={
         "title": TEXT_LANGUAGE.title,
@@ -301,6 +282,7 @@ TEXT_PLAN = WikidataPlan(
         "lang": claim("P407", lang="en"),
         "description": description(),
         "series": claims("P179"),
+        "authors": claims("P50"),
         "publishers": claims("P123"),
         "genres": claims("P136", lang="en"),
         "identifiers": ext_ids(
@@ -314,10 +296,7 @@ TEXT_PLAN = WikidataPlan(
             P1085="librarything",
             P2969="goodreads",
         ),
-        "extra": TEXT_LANGUAGE.i18n,
-    },
-    links={
-        "author_ids": LinkRef(item_ids("P50"), model=Person),
+        "i18n": TEXT_LANGUAGE.i18n,
     },
 )
 
@@ -326,7 +305,6 @@ VIDEO_LANGUAGE = _work_language("P179", "P57", "P272", "P136", "P407")
 VIDEO_PLAN = WikidataPlan(
     model=Video,
     when=lambda view: has_class(*VIDEO_KINDS)(view) or has_claim(*_VIDEO_ID_PROPS)(view),
-    key=_entity_id,
     language=VIDEO_LANGUAGE,
     fields={
         "title": VIDEO_LANGUAGE.title,
@@ -344,7 +322,7 @@ VIDEO_PLAN = WikidataPlan(
             P4947="tmdb",
             P4983="tmdb-tv",
         ),
-        "extra": VIDEO_LANGUAGE.i18n,
+        "i18n": VIDEO_LANGUAGE.i18n,
     },
 )
 
@@ -353,7 +331,6 @@ SOUND_LANGUAGE = _work_language("P179", "P175", "P264", "P136", "P407")
 SOUND_PLAN = WikidataPlan(
     model=Sound,
     when=lambda view: has_class(*SOUND_KINDS)(view) or has_claim(*_SOUND_ID_PROPS)(view),
-    key=_entity_id,
     language=SOUND_LANGUAGE,
     fields={
         "title": SOUND_LANGUAGE.title,
@@ -370,7 +347,7 @@ SOUND_PLAN = WikidataPlan(
             P436="musicbrainz",
             P1243="isrc",
         ),
-        "extra": SOUND_LANGUAGE.i18n,
+        "i18n": SOUND_LANGUAGE.i18n,
     },
 )
 

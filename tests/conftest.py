@@ -8,8 +8,7 @@ Fakes live here so every test file gets the same vocabulary:
   http_server     a real local HTTP server (transport tests without mocks)
 
 Only boundaries pkit does not own are faked: the network transport, the
-rclone binary, and remote operations. sqlite, the CAS and the filesystem
-stay real.
+rclone binary, and remote operations. The CAS and the filesystem stay real.
 """
 
 import email.message
@@ -382,8 +381,8 @@ def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         "PKIT_HTTP_WORKER_PROXY",
         "PKIT_WAYBACK_HOST",
         "PKIT_WAYBACK_WORKER_PROXY",
+        "PKIT_META_LANG",
         "PKIT_META_WORKER_PROXY",
-        "PKIT_META_PLUGINS_DIR",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -509,14 +508,6 @@ def repo(tmp_path: Path) -> Path:
 def manifest_path(repo: Path) -> Path:
     """The repo-local manifest path for the repo fixture."""
     return repo / ".pkit" / "manifest.json"
-
-
-@pytest.fixture
-def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A fresh record database, also visible through $PKIT_META_DB_PATH."""
-    path = tmp_path / "records.db"
-    monkeypatch.setenv("PKIT_META_DB_PATH", str(path))
-    return path
 
 
 @pytest.fixture

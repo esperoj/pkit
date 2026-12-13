@@ -26,7 +26,7 @@ for the bloated version.
 3. Can it be pure functions + plain data instead of class hierarchies,
    decorators, or new exception trees?
 4. Will the data stay readable in 20 years with plain POSIX/git/JSON/
-   SQLite tools?
+   Markdown tools?
 5. Do the tests prove real contracts/invariants rather than chasing
    artificial branch coverage?
 
@@ -38,19 +38,21 @@ A "no" on any of these is a design bug. Fix the design, not the symptom.
 - `pkit/archive` never imports `pkit.meta` or `sqlite3`: its location log
   is the repo-local `.pkit/manifest.json` (plain JSON, flock, atomic
   writes).
+- `pkit/meta` is stateless: fetch external metadata, emit Markdown + YAML
+  frontmatter (or JSON), keep no database and parse no `.md` back.
 - Errors: stdlib `ValueError`/`OSError` for caller-fixable problems,
   shared `PkitError`/`TransientError` (pkit.lib.errors) for operational
   ones. No per-tool exception trees.
 - Exit codes: 2 usage, 75 retry later, 1 unexpected. stdout is data,
   stderr is diagnostics, progress renders only on a TTY.
-- Stateless helpers have no `close()`; only real OS handles
-  (sqlite.Database) are context managers.
+- Stateless helpers have no `close()`; only real OS handles are context
+  managers.
 
 ## Where code goes
 
 - system `bin/` — generic wrappers useful outside pkit.
 - `scripts/` — thin glue combining pkit with external commands
-  (`archive-pack`, `meta-gui`).
+  (`archive-pack`).
 - `pkit/<tool>/` — state, invariants, protocols, complex parsing.
 
 ## Before you finish

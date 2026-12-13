@@ -1,10 +1,9 @@
 """Smoke tests for the scripts/ helpers.
 
 Cover shell syntax, argument validation, clean fallbacks when optional
-binaries (age, zip) are missing, archive-pack's contract, batch-run's
+binaries (age, zip) are missing, archive-pack's contract, and batch-run's
 batch plumbing (through a minimal GNU parallel stand-in, or the real
-binary when installed), and meta-gui's datasette launch.
-Interactive flows: see docs/scripts.org.
+binary when installed). Interactive flows: see docs/scripts.org.
 """
 
 import os
@@ -12,8 +11,6 @@ import random
 import shutil
 import stat
 import subprocess
-import sys
-from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -46,23 +43,6 @@ for arg in "$@"; do
 done
 printf 'stub-ciphertext\\n' > "$out"
 """
-
-
-def run_python_script(script, *args, path=None, cwd=None, env=None):
-    """Spawn one python script under test (meta-gui is python, not bash)."""
-    run_env = dict(os.environ)
-    if path is not None:
-        run_env["PATH"] = path
-    if env:
-        run_env.update(env)
-    return subprocess.run(
-        [sys.executable, str(SCRIPTS / script), *args],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=run_env,
-        cwd=None if cwd is None else str(cwd),
-    )
 
 
 def run_script(script, *args, path=None, cwd=None, env=None):
@@ -177,13 +157,6 @@ def restore(data: bytes, dest: Path, identity: Path | None = None) -> list[str]:
 def test_script_is_executable_and_syntax_valid(script):
     assert SCRIPTS.joinpath(script).stat().st_mode & 0o111
     shell.run([BASH, "-n", str(SCRIPTS / script)])  # a syntax error raises
-
-
-def test_meta_gui_is_executable_and_python_syntax_valid():
-    """meta-gui is python, not bash: compile it instead of bash -n."""
-    gui = SCRIPTS / "meta-gui"
-    assert gui.stat().st_mode & 0o111
-    compile(gui.read_text(encoding="utf-8"), str(gui), "exec")  # a syntax error raises
 
 
 class TestArchivePackArguments:
@@ -1119,87 +1092,3 @@ class TestBatchRunRealParallel:
         result = run_batch(["--", "echo", "hi"], input="a\n", cwd=tmp_path)
         assert result.returncode == 0, result.stderr
         assert "a\thi" in result.stdout  # --tag prefixes the item and a tab
-
-
-# --- meta-gui: the datasette PATH launcher -------------------------------------
-
-
-class TestMetaGui:
-    def test_missing_datasette_is_a_usage_error(self, tmp_path):
-        db = tmp_path / "records.db"
-        result = run_python_script("meta-gui", str(db), path=str(tmp_path), cwd=tmp_path)
-
-        assert result.returncode == 2
-        assert "datasette is not installed or not on PATH" in result.stderr
-
-    def test_migrations_run_before_serving(self, tmp_path):
-        """The stub datasette records its argv; the db must already be migrated."""
-        db = tmp_path / "records.db"
-        log = tmp_path / "datasette-args.txt"
-        stub_tool(tmp_path, "datasette", f'printf "%s\\n" "$@" > "{log}"\nexit 0\n')
-
-        result = run_python_script(
-            "meta-gui",
-            str(db),
-            "--host",
-            "127.0.0.2",
-            "--port",
-            "9001",
-            path=str(tmp_path / "bin"),
-            cwd=tmp_path,
-        )
-
-        assert result.returncode == 0, result.stderr
-        argv = log.read_text().splitlines()
-        assert argv[:2] == ["serve", str(db)]
-        for action in ("insert-row", "update-row", "delete-row", "execute-write-sql"):
-            assert f"permissions.{action}.unauthenticated" in argv
-            assert "true" in argv
-        assert "--host" in argv and "127.0.0.2" in argv
-        assert "--port" in argv and "9001" in argv
-        # the database exists and carries the current schema
-        import sqlite3
-
-        # sqlite3's context manager commits/rolls back but never closes; the
-        # connection GC'd later was the suite's ResourceWarning on CI.
-        with closing(sqlite3.connect(db)) as conn:
-            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-        assert {"persons", "texts"} <= tables
-
-    def test_plugins_dir_is_forwarded(self, tmp_path):
-        db = tmp_path / "records.db"
-        plugins = tmp_path / "plugins"
-        plugins.mkdir()
-        log = tmp_path / "datasette-args.txt"
-        stub_tool(tmp_path, "datasette", f'printf "%s\\n" "$@" > "{log}"\nexit 0\n')
-
-        result = run_python_script(
-            "meta-gui",
-            str(db),
-            "--plugins-dir",
-            str(plugins),
-            path=str(tmp_path / "bin"),
-            cwd=tmp_path,
-        )
-
-        assert result.returncode == 0, result.stderr
-        argv = log.read_text().splitlines()
-        assert argv[argv.index("--plugins-dir") + 1] == str(plugins)
-
-    def test_unreachable_db_is_a_usage_error(self, tmp_path):
-        blocker = tmp_path / "blocker"
-        blocker.write_text("not a directory", encoding="utf-8")
-        stub_tool(tmp_path, "datasette", "exit 0\n")
-
-        result = run_python_script(
-            "meta-gui", str(blocker / "records.db"), path=str(tmp_path), cwd=tmp_path
-        )
-
-        assert result.returncode == 2
-        assert "meta-gui:" in result.stderr
-
-    def test_help_documents_the_flags(self):
-        result = run_python_script("meta-gui", "--help")
-        assert result.returncode == 0
-        for text in ("db_path", "--host", "--port", "--plugins-dir"):
-            assert text in result.stdout, text

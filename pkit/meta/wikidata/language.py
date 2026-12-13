@@ -86,7 +86,7 @@ class LanguageRule:
 
     code_prop points at language items (their P424/P305/P218 code names the
     language). text_prop is the monolingual-text claim that names the item
-    and tags its own language. text_key is the extra["i18n"] key ("name"
+    and tags its own language. text_key is the record's i18n key ("name"
     for people, "title" for works). label_props lists claim properties whose
     item references are rendered as labels, so callers can warm them in one
     batch before extracting.
@@ -109,8 +109,8 @@ class LanguageRule:
         """The item's main text: title for works, name for people."""
         return pick_text(self._layers(view), lang=view.lang, orig_lang=view.orig_lang)
 
-    def i18n(self, view: EntityView) -> dict[str, Any]:
-        """extra["i18n"] for en, vi, zh, plus orig_lang when outside those."""
+    def i18n(self, view: EntityView) -> dict[str, dict[str, str]]:
+        """Translations for en, vi, zh, plus orig_lang when outside those."""
         layers = self._layers(view)
         descriptions = text_map(view.raw.get("descriptions"))
         i18n: dict[str, dict[str, str]] = {}
@@ -124,7 +124,7 @@ class LanguageRule:
                 entry["description"] = desc
             if entry:
                 i18n[code] = entry
-        return {"i18n": i18n} if i18n else {}
+        return i18n
 
 
 def choose_lang(pref: str, orig_lang: str) -> str:

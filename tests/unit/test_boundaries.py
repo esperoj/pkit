@@ -4,11 +4,12 @@ One package, four liftable parts, one direction of dependencies:
 
     lib       kernel: imports stdlib and pkit.version only
     wayback   standalone SDK: lib (+ pkit.version)
-    meta      records data layer: lib (+ pkit.version)
+    meta      stateless metadata fetcher: lib (+ pkit.version)
     archive   CAS + manifest: lib and wayback (+ pkit.version)
 
 archive must NEVER import pkit.meta or sqlite3 — its location log is the
-repo-local .pkit/manifest.json, not the records database. Nothing imports
+repo-local .pkit/manifest.json, not a database. meta owns no database at
+all: it fetches external metadata and renders plain text. Nothing imports
 upward, no tool imports a peer except archive reaching down to wayback
 captures and CDX listings through its client — and nothing imports upward.
 Keeping imports inside these rules is what makes each part independently
@@ -113,7 +114,7 @@ def test_pkit_version_is_a_leaf():
 
 
 def test_archive_never_imports_meta_or_sqlite():
-    """The archive tool owns a repo-local JSON manifest, not the records database."""
+    """The archive tool owns a repo-local JSON manifest, not a database."""
     for path in sorted((PKIT / "archive").rglob("*.py")):
         parsed = ast.parse(path.read_text(encoding="utf-8"))
         targets: set[str] = set()
@@ -124,4 +125,20 @@ def test_archive_never_imports_meta_or_sqlite():
                 targets.add(node.module)
         assert not any(t == "sqlite3" or t.startswith("pkit.meta") for t in targets), (
             f"{path} imports sqlite3 or pkit.meta"
+        )
+
+
+def test_meta_is_stateless():
+    """The metadata tool emits text; it owns no database or SQL helpers."""
+    for path in sorted((PKIT / "meta").rglob("*.py")):
+        parsed = ast.parse(path.read_text(encoding="utf-8"))
+        targets: set[str] = set()
+        for node in ast.walk(parsed):
+            if isinstance(node, ast.Import):
+                targets.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                targets.add(node.module)
+        assert "sqlite3" not in targets, f"{path} imports sqlite3"
+        assert not any(t in {"pkit.lib.sql", "pkit.lib.sqlite"} for t in targets), (
+            f"{path} imports a database helper"
         )

@@ -2,11 +2,11 @@
 
 import pytest
 
-from pkit.meta.wikidata import WikidataSource
+from pkit.meta.wikidata import WikidataClient
 
 
 @pytest.fixture
 def wikidata(fake_http, monkeypatch):
-    """Point pkit.meta.load's sources at a WikidataSource with a fake transport."""
-    monkeypatch.setattr("pkit.meta.load.SOURCES", (lambda: WikidataSource(http=fake_http),))
+    """Point pkit.meta.fetch at a WikidataClient with a fake transport."""
+    monkeypatch.setattr("pkit.meta.fetch._client", lambda: WikidataClient(http=fake_http))
     return fake_http

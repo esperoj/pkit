@@ -21,9 +21,9 @@ line per package, ~name==version~ — then adds ~pkit~ itself editable with
 ~--no-deps~: the project is never resolved, only installed.
 
 pkit has no runtime dependencies and no optional extras — there is no
-~requirements.txt~, only the dev lock. ~scripts/meta-gui~ runs a
-~datasette~ command from ~PATH~; install and update it with its own tool
-(for example ~pipx install datasette~), outside pkit's locks.
+~requirements.txt~, only the dev lock. Every tool is stdlib-only; ~zip~,
+~age~, and ~rclone~ are external commands used by scripts and archive
+workflows, installed and updated outside pkit's locks.
 
 * Locking
 

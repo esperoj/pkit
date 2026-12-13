@@ -1,44 +1,86 @@
 #+title: pkit meta
 
-Record database: sqlite tables for typed records, a JSON file repo for
-sync between machines, and integrity checks.
+Stateless external metadata: fetch one Wikidata item, normalize it against
+the record models, and print a Markdown note with YAML frontmatter (or
+JSON). There is no local database, no repo sync, and no migrations — the
+output is the artifact. Indexing and querying belong to external tools such
+as ~zk~, and tasks stay in a single Org file outside pkit.
 
 * CLI
 
 #+begin_src sh
-pkit meta dump [REPO]                                # database -> <repo>/<table>.json; prints the record count
-pkit meta load [--refresh] [--lang LANG] [SOURCE]    # JSON repo or source URL -> database; prints the count
-pkit meta migrate                                   # apply pending migrations; prints each applied name
-pkit meta validate                                   # orphan link rows, duplicate ids/identifiers; silent when clean
-pkit meta find TYPE [--where KEY=VALUE] ...         # list records of one type, filtered; one JSON per line
+pkit meta fetch [SOURCE] [--lang LANG] [--json]
 #+end_src
 
-~REPO~ defaults to ~[meta] repo_path~. The database comes from
-~[meta] db_path~ or ~$PKIT_META_DB_PATH~. When loading a source URL
-(such as ~wikidata:Q42~ or ~wikidata:Q82050~), existing records matched by
-identifier are skipped unless ~--refresh~ is passed. ~validate~ prints
-each issue to stdout and exits 1 if any were found (0 when clean).
-~migrate~ prints one newly applied migration name per line and is silent
-when the database is current. ~dump~, ~validate~ and ~find~ open the
-database read-only.
+~SOURCE~ is a Wikidata QID or URL (~wikidata:Q42~,
+~https://www.wikidata.org/wiki/Q42~, or an ~ids=~ API URL). When it is
+omitted or ~-~, the first non-empty line of stdin is used:
 
-* GUI (datasette on PATH)
+#+begin_src sh
+pkit meta fetch wikidata:Q42                      # Markdown frontmatter on stdout
+pkit meta fetch --lang zh wikidata:Q1001          # force Chinese main fields
+pkit meta fetch --json wikidata:Q42               # the same fields as one JSON object
+echo wikidata:Q82050 | pkit meta fetch            # Unix pipe
+pkit meta fetch wikidata:Q42 > Q42.md             # a note, ready for zk
+#+end_src
 
-The browser lives in ~scripts/meta-gui~ now, not the core CLI (see
-[[file:scripts.org][docs/scripts.org]]): it reads ~[meta] db_path~ and ~[meta]
-plugins_dir~, runs pkit's migrations first so the GUI always serves the
-current schema, then replaces itself with ~datasette serve~. Every table
-is writable: Datasette 1.0's permission system grants the unauthenticated
-actor — the local browser, since the server binds ~127.0.0.1~ — the
-row-level actions (~insert-row~, ~update-row~, ~delete-row~,
-~execute-write-sql~) on all of them. Schema actions are deliberately not
-granted: the schema belongs to pkit's migrations, and a GUI that could
-drift it would break ~pkit meta load~. datasette is an external command:
-install it separately so it is on ~PATH~; pkit never imports it.
+stdout is data only; diagnostics go to stderr. A missing source, an
+unsupported URL/item, or an invalid language exits ~2~, a transient HTTP
+failure exits ~75~, and an unexpected failure exits ~1~.
+
+* Output
+
+The default is a Markdown note whose whole body is frontmatter:
+
+#+begin_example
+---
+type: text
+title: 三体
+kind: novel
+publication_date: "2008-01-01"
+lang: Chinese
+description: 刘慈欣创作的长篇科幻小说
+authors:
+  - 刘慈欣
+identifiers:
+  - "wikidata:Q1001"
+  - "isbn13:9787536692930"
+i18n:
+  en:
+    title: The Three-Body Problem
+    description: science fiction novel
+---
+#+end_example
+
+The body is intentionally empty: pkit fetched metadata, not prose. Append
+notes after the closing ~---~ and let ~zk~ or git own the file from there.
+
+Fields:
+
+- ~type~ — ~text~, ~video~, ~sound~, ~person~, or ~software~.
+- ~title~ / ~name~, ~kind~, ~description~, dates, ~lang~, and the type's
+  own lists (~authors~, ~directors~, ~performers~, ~developers~, ~series~,
+  ~publishers~, ~platforms~, ~genres~, ~licenses~, ~occupations~).
+- ~authors~ is a plain list of names. There are no child Person records:
+  the relationship is text in the note, not a link table.
+- ~identifiers~ — external IDs as ~prefix:value~, with the canonical
+  Wikidata key first (~wikidata:Q1001~, ~isbn13:...~, ~imdb:...~, ...).
+- ~i18n~ — translations for ~en~, ~vi~, ~zh~, plus the item's original
+  language when outside those three: ~i18n.<lang>.title~ (or ~.name~) and
+  ~i18n.<lang>.description~.
+
+Empty fields and list entries are omitted, so a note only carries what the
+source actually provided. YAML is emitted by a few stdlib functions, with
+no parser and no dependency: strings that could be read as another scalar
+(dates, numbers, ~true~, ~null~, URLs) are double-quoted. pkit never reads
+a ~.md~ file back.
+
+~--json~ prints the same mapping (minus empty fields) as one indented JSON
+object with UTF-8 text unescaped.
 
 * Languages
 
-Source imports support ~auto~, ~en~, ~vi~, and ~zh~ via ~--lang~,
+Main fields support ~auto~, ~en~, ~vi~, and ~zh~ via ~--lang~,
 ~$PKIT_META_LANG~, or ~[meta] lang~ in ~~/.config/pkit/config.toml~
 (default ~auto~):
 
@@ -47,32 +89,27 @@ Source imports support ~auto~, ~en~, ~vi~, and ~zh~ via ~--lang~,
 lang = "auto"
 #+end_src
 
-- *Main fields* (~title~, ~name~, ~description~, ~series~, ~publishers~, ~developers~)
-  use the selected language. Under ~auto~, an item uses its original
-  language (~P407~ / ~P1559~ / ~P103~ / ~P1476~) when unambiguous and in
-  ~en~, ~vi~, or ~zh~; otherwise it falls back to ~en~ (and then ~zh~ → ~vi~
-  → original language if a translation is missing).
+- *Main fields* (~title~, ~name~, ~description~, ~series~, ~publishers~,
+  ~developers~, ~authors~) use the selected language. Under ~auto~, an item
+  uses its original language (~P407~ / ~P1559~ / ~P103~ / ~P1476~) when
+  unambiguous and in ~en~, ~vi~, or ~zh~; otherwise it starts from ~en~.
+  A missing value falls through in the order selected language → ~en~ →
+  ~vi~ → ~zh~ → original language → any available translation.
 - *Chinese script priority*: Simplified first (~zh-hans~ → ~zh-cn~ → ~zh~
   → ~zh-sg~ → ~zh-hant~ → ~zh-tw~ → ~zh-hk~).
 - *Taxonomy fields* (~kind~, ~lang~, ~genres~, ~gender~, ~country~,
   ~occupations~, ~platforms~, ~licenses~, ~directors~, ~performers~) stay
-  in English so queries remain uniform.
-- *Translations in ~extra["i18n"]~*: every available entry in ~en~, ~vi~,
-  ~zh~, plus the item's original language when outside those three, is
-  stored under ~extra.i18n.<lang>~.
-- *One mapping per type*: each import plan's QID-to-kind table and
-  language rule (see ~pkit/meta/wikidata/plans.py~) drive what it matches
-  (~P31~ classes and external-ID properties), the ~kind~ it assigns, its
-  language item (P103 for people, P407 for works), and its own text
-  (P1559 / P1476). A ~Source~ decodes each item once into a ~Fetched~ —
-  model, canonical key, field values, child keys per link — which
-  ~pkit.meta.load~ consumes as-is; ~fetch()~ is the whole source contract
-  plus ~match(url)~.
+  in English so the vocabulary remains uniform.
+- *One plan per type*: ~pkit/meta/wikidata/plans.py~ holds each plan's
+  QID-to-kind table, language rule, and field extractors. The client
+  selects the first matching plan, warms referenced labels in one batch,
+  and builds the record directly — one decode, no intermediate source
+  protocol.
 
 Wikidata requests use the global ~[http] worker_proxy~. Set
 ~[meta] worker_proxy~ or ~$PKIT_META_WORKER_PROXY~ to override it for
-imports only; unset (or an empty TOML value) inherits the global proxy,
-while code constructing ~WikidataSource(worker_proxy="")~ opts out:
+fetches only; unset (or an empty TOML value) inherits the global proxy,
+while code constructing ~WikidataClient(worker_proxy="")~ opts out:
 
 #+begin_src toml
 [meta]
@@ -81,121 +118,31 @@ worker_proxy = "https://worker.example/?url="
 
 * Record types
 
-| Type       | Covers                                            | id              |
-|------------+---------------------------------------------------+-----------------|
-| ~Text~     | Books, manga, comics, articles, journals, manuals | UUID4           |
-| ~Video~    | Movies, series, episodes, anime                   | UUID4           |
-| ~Sound~    | Songs, albums, singles, podcasts                  | UUID4           |
-| ~Person~   | Authors, creators                                 | UUID4           |
-| ~Software~ | Applications, libraries, OSes, video games        | UUID4           |
+| Type       | Covers                                            |
+|------------+---------------------------------------------------|
+| ~Text~     | Books, manga, comics, articles, journals, manuals |
+| ~Video~    | Movies, series, episodes, anime                   |
+| ~Sound~    | Songs, albums, singles, podcasts                  |
+| ~Person~   | Authors, creators                                 |
+| ~Software~ | Applications, libraries, OSes, video games        |
 
-Content-addressed files are ~pkit.archive~'s business now: the location log
-is the repo-local ~.pkit/manifest.json~, not a table here (see
-[[file:archive.org][docs/archive.org]]). Legacy databases keep their old
-~files~ rows untouched — nothing drops them.
-
-* Migrations
-
-One table per ~.sql~ file under ~pkit/meta/migrations/~, applied in name
-order and recorded in a ~_migrations~ table:
-
-#+begin_example
-0002_persons.sql  0003_texts.sql  0004_text_authors.sql
-0005_software.sql  0006_videos.sql  0007_sounds.sql
-#+end_example
-
-Connections check migrations read-only first and only take a write lock
-when something is pending, so concurrent readers (a parallel
-~pkit archive verify~ sweep) never block each other; ~migrate()~ enables
-WAL journaling best-effort and is safe to run concurrently. Link tables
-deliberately carry no foreign keys, so records can be imported in any
-order.
-
-* Sync between machines
-
-#+begin_src sh
-pkit meta dump ~/records       # then commit ~/records to git
-git pull && pkit meta load     # on the other machine
-#+end_src
-
-One file per table, one JSON array per file, rows sorted by id, so
-unchanged data produces byte-identical files (clean git diffs). Link
-tables are not synced separately — links live inside their parent rows
-and are rebuilt on load.
-
-A whole repo directory load also synchronizes deletions: records absent
-from ~<repo>/<table>.json~ are deleted from that table in one
-transaction, so a record removed on another machine does not silently
-resurrect on the next dump. A single-file ~load one.json~ stays additive —
-a file carries records, not a whole table.
-
-* Find
-
-~pkit meta find~ is the thin shell over ~db.find~: one type, its filters,
-its vocabulary, on stdout:
-
-#+begin_src sh
-pkit meta find text                                    # every text, newest first, one JSON per line
-pkit meta find person --where name=Jun                 # scalar equality
-pkit meta find text --where kind=manga,manhwa          # comma list: IN (OR within one field)
-pkit meta find text --where kind=manga --where genres=fantasy   # repeatable: ANDed across fields
-pkit meta find video --sort -duration --limit 10       # find()'s sort/limit/offset
-pkit meta find text --json                             # one JSON array instead
-#+end_src
-
-Plain output is one record per line as JSON (the streaming form of a
-dump); ~--json~ prints one array. Unknown types, sorts and fields are
-usage errors; a missing ~=~ or an empty value in ~--where~ is refused
-rather than quietly matching nothing. Comma-separated values make the
-list ~find~ turns into ~IN~ / membership (repeating the same key keeps
-the last one — put the alternatives in the comma list). The database is
-opened read-only.
+Content-addressed files are ~pkit.archive~'s business: the location log is
+the repo-local ~.pkit/manifest.json~ (see [[file:archive.org][docs/archive.org]]).
 
 * Library
 
 #+begin_src python
-from pkit.meta import dump, load
-from pkit.meta.db import MetaDB
-from pkit.meta.models import Person, Software, Sound, Text, Video
+from pkit.meta.fetch import fetch
+from pkit.meta.markdown import render_json, render_markdown
 
-with MetaDB() as db:
-    db.put(Text(id="t1", title="Pandora Hearts", kind="manga", author_ids=["p1"]))
-    db.put(Software(id="s1", title="Tales of the Abyss", kind="game", series=["Tales"]))
-    record = db.get("t1")                       # by id, any table
-    records = db.find(Text)                     # newest first; sort= flips the order
-    oldest = db.find(Text, sort="created_at")   # id, slug, timestamps, scalar fields
-    dark = db.find(Text, where={"genres": "dark fantasy", "author_ids": ["p1", "p2"]})
-    author = db.find_one(where={"identifiers": "wikidata:Q42"})       # any table
-    by_name = db.find_one(Person, where={"name": "Jun"})              # one table
-    issues = db.validate()                      # orphans, duplicate ids/identifiers
-    recent = db.find(Text, sort="-updated_at", limit=10)               # `find`'s engine
-
-with MetaDB(readonly=True) as db:  # no DDL, no write lock, no migrations
-    record = db.get("t1")
-
-dump.dump("~/records")  # records -> JSON repo
-load.load("~/records")  # JSON repo -> records
-load.load("wikidata:Q82050")  # import a game or software item from Wikidata
-load.load("wikidata:Q42", refresh=True, lang="zh")  # force Chinese main fields
+text = fetch("wikidata:Q1001")              # a frozen Text record
+text = fetch("wikidata:Q1001", lang="zh")   # force Chinese main fields
+print(render_markdown(text), end="")        # frontmatter note
+print(render_json(text), end="")            # same fields as JSON
 #+end_src
 
-Four find methods cover everything:
-
-- ~get(record_id)~ — fetch by id across the stored tables.
-- ~find(model, where=..., sort=..., limit=..., offset=...)~ — list one
-  table. ~where~ ANDs filters: scalar fields compare by equality (a
-  collection becomes ~IN~), array fields (~identifiers~, ~genres~, ...)
-  match by membership, link fields (~author_ids~) match through the link
-  table; an empty collection matches nothing.
-- ~find_one(model=None, where=...)~ — the deduplication probe: first
-  match on one model, or on every stored model carrying the ~where~ keys.
-  ~find_one(where={"identifiers": "wikidata:Q42"})~ answers "is this item
-  already imported, whatever its type".
-- unknown types, sorts and fields raise ~ValueError~ listing known values.
-
-~put~ accepts a record or a plain mapping and returns the stored record;
-missing ids and slugs are filled in. Records use UUID4 ids and keep
-external IDs (~wikidata:...~, ~isbn13:...~, ~igdb:...~, ...) in
-~identifiers~. The five models are ordinary frozen dataclasses; the
-column layout (scalar/JSON/link fields) is computed from the fields by the
-helpers in ~pkit.meta.models~ — no registration, no metaprogramming.
+The five models are ordinary frozen dataclasses with flat fields; the
+renderer walks ~dataclasses.fields~. Fetch failures are plain
+~ValueError~ for caller-fixable input and the shared ~HttpError~ /
+~TransientError~ for transport problems, so the CLI's exit-code mapping is
+the same one every pkit tool uses.

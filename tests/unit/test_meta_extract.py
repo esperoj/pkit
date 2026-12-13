@@ -362,9 +362,7 @@ def test_language_rule_i18n_tracks_primary_and_original_languages():
     }
 
     assert PERSON_LANGUAGE.i18n(view(raw, orig_lang="ja")) == {
-        "i18n": {
-            "en": {"name": "Name", "description": "desc"},
-            "ja": {"name": "名前"},
-        }
+        "en": {"name": "Name", "description": "desc"},
+        "ja": {"name": "名前"},
     }
     assert PERSON_LANGUAGE.i18n(view({})) == {}

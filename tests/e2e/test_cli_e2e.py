@@ -6,12 +6,12 @@ other: ~sys.argv~ as a real interpreter parses it, exit codes as a shell
 collects them, stdout piped between processes, stdin read through a real pipe,
 and the three documented entry points (BusyBox subcommand, ~pkit-<tool>~
 module, ~python -m pkit.<tool>~) staying in lockstep. Everything under the
-processes is real: sqlite, the CAS, the filesystem, a local HTTP server.
-Nothing is imported in-process here; that depth stays in
-~tests/integration~.
+processes is real: the CAS, the filesystem, a local HTTP server. Nothing is
+imported in-process here; that depth stays in ~tests/integration~.
 """
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -27,7 +27,10 @@ WB = ""
 
 
 def run_pkit(
-    *args: str, input: str | None = None, cwd: str | Path | None = None
+    *args: str,
+    input: str | None = None,
+    cwd: str | Path | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """One `python -m pkit ...` as a real process; cwd defaults to the repo root."""
     return subprocess.run(
@@ -38,6 +41,7 @@ def run_pkit(
         cwd=str(cwd or REPO_ROOT),
         timeout=120,
         check=False,
+        env=None if env is None else {**os.environ, **env},
     )
 
 
@@ -85,23 +89,72 @@ def test_every_tool_entry_point_answers_help_and_version(tool):
     assert f"usage: pkit {tool}" in help_text.stdout
 
 
-def test_busybox_and_module_entry_points_stay_in_lockstep(repo, db_path):
+def test_busybox_and_module_entry_points_stay_in_lockstep():
     """`python -m pkit meta ...` and `python -m pkit.meta ...` are one CLI."""
     module = subprocess.run(
-        [sys.executable, "-m", "pkit.meta", "find", "person"],
+        [sys.executable, "-m", "pkit.meta", "fetch"],
+        input="",
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,
         timeout=120,
         check=False,
     )
-    busybox = run_pkit("meta", "find", "person")
+    busybox = run_pkit("meta", "fetch", input="")
 
-    assert module.returncode == busybox.returncode == 0
-    assert module.stdout == busybox.stdout == ""  # no persons yet, silent success
+    assert module.returncode == busybox.returncode == 2
+    assert module.stdout == busybox.stdout == ""  # no source: only a diagnostic
+    assert "no source" in module.stderr == busybox.stderr
 
 
-def test_archive_lifecycle_as_processes(repo, db_path):
+def test_meta_fetch_emits_markdown_over_a_real_pipe(http_server):
+    """The stateless contract: source in, YAML frontmatter out, no database."""
+    http_server.route(
+        "GET",
+        "/w/api.php",
+        json={
+            "entities": {
+                "Q42": {
+                    "id": "Q42",
+                    "labels": {"en": {"value": "Douglas Adams"}},
+                    "descriptions": {"en": {"value": "writer"}},
+                    "claims": {
+                        "P31": [
+                            {
+                                "mainsnak": {
+                                    "snaktype": "value",
+                                    "property": "P31",
+                                    "datavalue": {
+                                        "type": "wikibase-entityid",
+                                        "value": {"entity-type": "item", "id": "Q5"},
+                                    },
+                                },
+                                "rank": "normal",
+                            }
+                        ]
+                    },
+                }
+            }
+        },
+    )
+
+    proc = run_pkit(
+        "meta",
+        "fetch",
+        "wikidata:Q42",
+        env={"PKIT_HTTP_WORKER_PROXY": f"{http_server.url}/?url="},
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.startswith("---\n")
+    assert "type: person\n" in proc.stdout
+    assert "name: Douglas Adams\n" in proc.stdout
+    assert '  - "wikidata:Q42"\n' in proc.stdout
+    assert proc.stdout.endswith("---\n")
+    assert http_server.requests[0]["target"].startswith("https://www.wikidata.org/")
+
+
+def test_archive_lifecycle_as_processes(repo):
     """add -> find -> verify, one process per step, exit codes as the shell
     sees them. The verify-by-id form runs with the user standing in the tree,
     so the CAS discovery (which walks up from the path, or the cwd for ids)
@@ -125,28 +178,6 @@ def test_archive_lifecycle_as_processes(repo, db_path):
     ):
         assert verified.returncode == 0, verified.stderr
         assert "local\tok" in verified.stdout
-
-
-def test_meta_round_trip_as_processes(db_path, tmp_path):
-    source = tmp_path / "source"
-    source.mkdir()
-    (source / "persons.json").write_text(
-        json.dumps([{"id": "p1", "type": "person", "name": "Jun"}]) + "\n", encoding="utf-8"
-    )
-
-    loaded = run_pkit("meta", "load", str(source))
-    assert loaded.returncode == 0, loaded.stderr
-    assert loaded.stdout.strip() == "1"
-
-    found = run_pkit("meta", "find", "person", "--where", "name=Jun")
-    assert found.returncode == 0, found.stderr
-    (row,) = [json.loads(line) for line in found.stdout.splitlines()]
-    assert row["name"] == "Jun"
-
-    dumped = tmp_path / "dump"
-    result = run_pkit("meta", "dump", str(dumped))
-    assert result.returncode == 0, result.stderr
-    assert json.loads((dumped / "persons.json").read_text(encoding="utf-8"))[0]["name"] == "Jun"
 
 
 def test_wayback_save_reads_stdin_over_a_real_pipe(http_server):
