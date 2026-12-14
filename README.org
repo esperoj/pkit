@@ -93,8 +93,7 @@ pkit/
 
 docs/                    # practical guides: meta, archive, wayback, workflow, scripts
 scripts/                 # project workflow helpers, outside the package
-├── archive-pack
-└── batch-run
+└── archive-pack
 #+end_src
 
 Every tool has three entry points (console script ~pkit-<tool>~, BusyBox

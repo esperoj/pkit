@@ -999,3 +999,19 @@ Plan for this when v1
   - Tags: :tests: :refactor: :wayback:
   - Done: =make check= green; 602 passed, 3 env skips; overall coverage
     unchanged at 98% with identical missing-line sets.
+
+* DONE Finish moving batch-run out of pkit
+  =docs/scripts.org= already said the batch engine belongs to the system
+  repo's =bin= module, but =scripts/batch-run= and a 500-line test block
+  still lived here. The duplicate is gone: pkit keeps only
+  =archive-pack=, and system's =modules/bin/dotfiles/.local/bin/batch-run=
+  with its own bats suite is the single implementation. README's scripts
+  tree follows; =docs/archive.org= and =docs/scripts.org= keep calling
+  batch-run as the external system tool it now is.
+  The system copy also fixed resume for quoted items: GNU parallel's
+  joblog shell-quotes replacement values and writes newlines as NUL, so
+  matching the raw rendered command missed every item with spaces,
+  quotes or newlines. The engine now resumes on a SHA-256 of parallel's
+  logged byte form.
+  - Tags: :scripts: :batch: :cleanup:
+  - Done: =make check= green (574 passed).
